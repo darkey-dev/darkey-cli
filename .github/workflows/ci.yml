@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      # darkey-core and darkey-api (tests) are fetched over git; while the repos are private this needs a token.
+      DARKEY_CORE_TOKEN: ${{ secrets.DARKEY_CORE_TOKEN }}
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - if: env.DARKEY_CORE_TOKEN != ''
+        run: git config --global url."https://x-access-token:${DARKEY_CORE_TOKEN}@github.com/".insteadOf "https://github.com/"
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+

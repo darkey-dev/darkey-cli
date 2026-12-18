@@ -2,10 +2,41 @@
 name = "darkey-cli"
 version = "0.1.0"
 edition = "2024"
+description = "Darkey CLI: lets AI agents use secrets without ever seeing them"
+license = "MIT"
+repository = "https://github.com/darkey-dev/darkey-cli"
 
 [dependencies]
+aho-corasick = "1.1.5"
+anyhow = "1.0.105"
+axum = "0.8.9"
+base64 = "0.23.1"
+bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
+futures-util = "0.3.34"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", features = ["brotli", "deflate", "gzip", "json", "stream", "zstd"] }
+rmcp = { version = "3.16.0", features = ["server", "transport-io", "macros"] }
+rpassword = "7.5.5"
+rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std", "logging"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.54.2", features = ["full"] }
+toml = "1.2.3"
+url = "2.5.9"
+zeroize = { version = "1.9.2", features = ["derive", "serde"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32.0", features = ["signal"] }
 
 [[bin]]
 name = "darkey"
 path = "src/main.rs"
+
+[dev-dependencies]
+axum-server = { version = "0.9.2", features = ["tls-rustls"] }
+darkey-api = { git = "https://github.com/darkey-dev/darkey-api", branch = "main" }
+darkey-core = { git = "https://github.com/darkey-dev/darkey-core", branch = "main" }
+tempfile = "3.27.0"
