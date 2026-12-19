@@ -184,8 +184,8 @@ enum AgentsCmd {
     Create {
         #[arg(long)]
         name: String,
-        /// Project id the agent may use (repeatable)
-        #[arg(long = "project", required = true)]
+        /// Project id the agent may use (repeatable). None: the agent asks with `darkey request`
+        #[arg(long = "project")]
         projects: Vec<String>,
         /// Lifetime in seconds
         #[arg(long)]
