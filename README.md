@@ -146,13 +146,23 @@ ou, dans un fichier de configuration MCP :
 
 Aucun outil ne renvoie une valeur en clair. Quand un outil échoue faute d'accès, son message indique d'utiliser `request_access`. Les descriptions des outils demandent au modèle une raison honnête et précise, et précisent qu'un refus est définitif.
 
-## Demander un accès (`darkey me`, `darkey request`)
+## Demander un accès (`darkey keys`, `darkey me`, `darkey request`)
 
 Un token d'agent n'accède qu'aux projets que le propriétaire lui a attribués. Pour une clé d'un autre projet, ou quand un accès temporaire a expiré, l'agent **demande cette clé** : le propriétaire voit une grande fenêtre bloquante dans l'app desktop (agent, clé, projet, raison, durée proposée), choisit la durée (1 h à 90 jours) et clique **Refuser** ou **Autoriser**. Un « oui » ouvre **cette clé seule**, jamais le reste du projet : une demande par clé.
 
 Quand la tâche a vraiment besoin de beaucoup des clés d'un projet (déployer une app qui lit toute sa configuration, par exemple), l'agent peut demander le **projet entier** en omettant `--secret`. La popup avertit alors le propriétaire que toutes les clés du projet s'ouvrent. L'accès reste limité dans le temps.
 
+Pour trouver le nom exact de la clé à demander, `darkey keys` liste tous les projets et les noms de leurs clés (jamais les valeurs), avec celles déjà accessibles :
+
 ```bash
+darkey keys
+# GLOBAL  (8c1e…)  no access
+#   * CLOUDFLARE_API_TOKEN  ask
+#   * DOKPLOY_API_KEY       ask
+#
+# ios  (6d0c…)  whole project, permanent
+#   * ASC_API_KEY (file)  ok
+
 darkey me
 # agent:    ci (3b1f…)
 # projects:

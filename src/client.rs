@@ -71,6 +71,32 @@ pub struct MeProject {
     pub expires_at: Option<i64>,
 }
 
+/// `GET /v1/agent/catalog`: every project and the names of its secrets, never a value.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Catalog {
+    pub projects: Vec<CatalogProject>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CatalogProject {
+    pub id: String,
+    pub name: String,
+    /// `project` (every secret), `keys` (some secrets, one by one) or `none`.
+    pub access: String,
+    /// When the whole-project access ends; `None` when permanent or absent.
+    pub expires_at: Option<i64>,
+    pub secrets: Vec<CatalogSecret>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CatalogSecret {
+    pub name: String,
+    pub kind: String,
+    pub access: bool,
+    /// When a single-secret grant ends.
+    pub expires_at: Option<i64>,
+}
+
 /// An access request just created: `status` is `pending`, `expires_at` is when the owner's
 /// window to answer closes.
 #[derive(Debug, Serialize, Deserialize)]
@@ -246,6 +272,15 @@ impl DarkeyClient {
             .await
             .map_err(agent_error)?;
         serde_json::from_value(v).context("unexpected response from /v1/agent/me")
+    }
+
+    pub async fn catalog(&self, token: &str) -> Result<Catalog> {
+        let v = self
+            .call(Method::GET, "/v1/agent/catalog", Some(token), None)
+            .await
+            .map_err(agent_error)?;
+        serde_json::from_value(v)
+            .context("unexpected response from /v1/agent/catalog (server too old?)")
     }
 
     /// Asks the owner for access to one `secret` of `project` (id or name), for `ttl_secs` once

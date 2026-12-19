@@ -672,7 +672,7 @@ dependencies = [
 [[package]]
 name = "darkey-api"
 version = "0.1.0"
-source = "git+https://github.com/darkey-dev/darkey-api?branch=main#b6d67312ce668ad12b8660371f598ee1547c531f"
+source = "git+https://github.com/darkey-dev/darkey-api?branch=main#3190142753ac0ae45bb03db100ad465e4ee1a2ae"
 dependencies = [
  "axum",
  "axum-server",

@@ -75,6 +75,13 @@ enum Command {
     /// Show this agent, the projects it may use now and the single secrets granted to it, with
     /// when temporary grants end
     Me,
+    /// List every project and the names of its secrets (never a value), with the ones you may
+    /// use now. Use it to find the exact name to pass to `darkey request --secret`.
+    Keys {
+        /// Only this project (id or name)
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Ask the owner for access to one secret (key) of a project, or to the whole project; they
     /// answer Yes/No in the Darkey desktop app and choose how long access lasts. A yes for a
     /// secret opens that secret only, never the rest of the project.
@@ -693,6 +700,52 @@ async fn me(s: &Settings) -> Result<()> {
     Ok(())
 }
 
+async fn keys(s: &Settings, only: Option<&str>) -> Result<()> {
+    let catalog = s.client()?.catalog(&s.agent_token()?).await?;
+    let projects: Vec<_> = catalog
+        .projects
+        .iter()
+        .filter(|p| only.is_none_or(|o| p.id == o || p.name == o))
+        .collect();
+    if projects.is_empty() {
+        match only {
+            Some(o) => bail!("no project {o}"),
+            None => println!("No project yet."),
+        }
+        return Ok(());
+    }
+    for (i, p) in projects.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        let access = match p.access.as_str() {
+            "project" => format!("whole project, {}", grant_end(p.expires_at)),
+            "keys" => "some keys, granted one by one".into(),
+            _ => "no access".into(),
+        };
+        println!("{}  ({})  {access}", p.name, p.id);
+        if p.secrets.is_empty() {
+            println!("  (no secrets)");
+            continue;
+        }
+        let width = p.secrets.iter().map(|k| k.name.len()).max().unwrap_or(0);
+        for k in &p.secrets {
+            let kind = if k.kind == "file" { " (file)" } else { "" };
+            let state = match (k.access, p.access.as_str()) {
+                (true, "project") => "ok".to_string(),
+                (true, _) => format!("ok, {}", grant_end(k.expires_at)),
+                (false, _) => "ask".to_string(),
+            };
+            println!("  * {:width$}{kind}  {state}", k.name);
+        }
+    }
+    println!();
+    println!(
+        "For a key marked ask: darkey request --project <project> --secret <NAME> --reason \"...\" --wait"
+    );
+    Ok(())
+}
+
 /// Exit codes of `darkey request --wait`.
 const EXIT_DENIED: i32 = 3;
 const EXIT_EXPIRED: i32 = 4;
@@ -899,6 +952,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
             return run::run_streaming(&resolved, &cmd).await;
         }
         Command::Me => me(&s).await?,
+        Command::Keys { project } => keys(&s, project.as_deref()).await?,
         Command::Request {
             project,
             secret,

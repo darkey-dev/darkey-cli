@@ -899,6 +899,23 @@ async fn request_approved_then_run_works() {
         refused.stderr
     );
 
+    let keys = darkey(&env.config, &["keys"], None).await;
+    assert_eq!(keys.code, 0, "{}", keys.stderr);
+    assert!(
+        keys.stdout
+            .contains(&format!("billing  ({billing})  no access"))
+            && keys.stdout.contains("* STRIPE_KEY")
+            && keys.stdout.contains("* STRIPE_OTHER")
+            && keys.stdout.contains("ask")
+            && !keys.stdout.contains(BILLING)
+            && !keys.stdout.contains(BILLING_OTHER),
+        "{}",
+        keys.stdout
+    );
+    let only = darkey(&env.config, &["keys", "--project", "billing"], None).await;
+    assert_eq!(only.code, 0, "{}", only.stderr);
+    assert!(!only.stdout.contains(&env.project), "{}", only.stdout);
+
     let me = darkey(&env.config, &["me"], None).await;
     assert_eq!(me.code, 0, "{}", me.stderr);
     assert!(me.stdout.contains("agent:    ci"), "{}", me.stdout);
