@@ -23,6 +23,7 @@ schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["full"] }
 toml = "1.2.3"
 url = "2.5.9"
@@ -39,4 +40,3 @@ path = "src/main.rs"
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 darkey-api = { git = "https://github.com/darkey-dev/darkey-api", branch = "main" }
 darkey-core = { git = "https://github.com/darkey-dev/darkey-core", branch = "main" }
-tempfile = "3.27.0"

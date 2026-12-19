@@ -1,4 +1,5 @@
-//! `darkey run`: secrets go into the child's environment only, and its output is masked.
+//! `darkey run`: secrets go into the child's environment only, and its output is masked. File
+//! secrets are written to a private temporary directory and passed as paths.
 
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -8,33 +9,39 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 
+use crate::files::TempFiles;
 use crate::mask::{MaskStream, Masker};
-use crate::secrets::Secrets;
+use crate::secrets::Resolved;
 
 /// Removes Darkey's own settings (token, config path...) from the child's environment.
-fn prepare(cmd: &mut Command, secrets: &Secrets) {
+fn prepare(cmd: &mut Command, resolved: &Resolved, files: &TempFiles) {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("DARKEY_") {
             cmd.env_remove(key);
         }
     }
-    for (name, value) in secrets.iter() {
+    for (name, value) in resolved.secrets.iter() {
         cmd.env(name, value);
+    }
+    for (name, path) in files.env() {
+        cmd.env(name, path);
     }
     cmd.kill_on_drop(true);
 }
 
 /// Runs `argv` with the terminal's stdin, streaming masked stdout/stderr. Returns the exit
-/// code to propagate: the child's own, or 128 + signal number as shells do.
-pub async fn run_streaming(secrets: &Secrets, argv: &[String]) -> Result<i32> {
+/// code to propagate: the child's own, or 128 + signal number as shells do. File secrets are
+/// removed once the child has exited.
+pub async fn run_streaming(resolved: &Resolved, argv: &[String]) -> Result<i32> {
     let (program, args) = argv.split_first().context("no command given")?;
-    let masker = Masker::new(secrets);
+    let masker = Masker::for_resolved(resolved);
+    let files = TempFiles::create(&resolved.files)?;
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    prepare(&mut cmd, secrets);
+    prepare(&mut cmd, resolved, &files);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -61,6 +68,7 @@ pub async fn run_streaming(secrets: &Secrets, argv: &[String]) -> Result<i32> {
     // Ignore broken pipes on our side: the exit code matters more.
     let _ = out.await;
     let _ = err.await;
+    drop(files);
     Ok(exit_code(status))
 }
 
@@ -73,7 +81,7 @@ pub struct Captured {
 
 /// Runs a shell command with no stdin and returns its masked, size-capped output.
 pub async fn run_captured(
-    secrets: &Secrets,
+    resolved: &Resolved,
     command: &str,
     cwd: Option<&str>,
     timeout: Duration,
@@ -82,7 +90,8 @@ pub async fn run_captured(
     if command.trim().is_empty() {
         bail!("empty command");
     }
-    let masker = Masker::new(secrets);
+    let masker = Masker::for_resolved(resolved);
+    let files = TempFiles::create(&resolved.files)?;
     let mut cmd = shell(command);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -93,7 +102,7 @@ pub async fn run_captured(
     // Its own process group, so a timeout also kills whatever the shell started.
     #[cfg(unix)]
     cmd.process_group(0);
-    prepare(&mut cmd, secrets);
+    prepare(&mut cmd, resolved, &files);
     let mut child = cmd.spawn().context("starting the shell")?;
     let pid = child.id();
     let out = tokio::spawn(capture(
@@ -121,12 +130,14 @@ pub async fn run_captured(
             Err(_) => Ok("[darkey: output unavailable, a background process kept it open]".into()),
         }
     };
-    Ok(Captured {
+    let captured = Captured {
         exit_code: status.map(exit_code),
         stdout: collect(out).await?,
         stderr: collect(err).await?,
         timed_out,
-    })
+    };
+    drop(files);
+    Ok(captured)
 }
 
 #[cfg(unix)]
@@ -265,9 +276,55 @@ fn forward_signals(_pid: Option<u32>) -> Vec<tokio::task::JoinHandle<()>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::secrets::{SecretFile, Secrets};
 
-    fn secrets() -> Secrets {
-        Secrets::from_pairs([("API_KEY".to_string(), "s3cr3t-value-123456".to_string())])
+    fn secrets() -> Resolved {
+        Secrets::from_pairs([("API_KEY".to_string(), "s3cr3t-value-123456".to_string())]).into()
+    }
+
+    const PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQg\nc29tZS1mYWtlLWtleS1tYXRlcmlhbC0xMjM0NTY3ODkw\n-----END PRIVATE KEY-----\n";
+
+    fn with_file() -> Resolved {
+        let mut r = secrets();
+        r.files.insert(
+            "APPLE_KEY".into(),
+            SecretFile {
+                filename: "AuthKey_TEST.p8".into(),
+                content: zeroize::Zeroizing::new(PEM.as_bytes().to_vec()),
+            },
+        );
+        r
+    }
+
+    #[tokio::test]
+    async fn file_secrets_are_paths_masked_and_removed() {
+        let c = run_captured(
+            &with_file(),
+            "test -f \"$APPLE_KEY\" && echo \"path=$APPLE_KEY\"; \
+             cat \"$APPLE_KEY\"; head -n 2 \"$APPLE_KEY\" | tail -n 1; \
+             base64 \"$APPLE_KEY\"; base64 -w0 \"$APPLE_KEY\"; echo",
+            None,
+            Duration::from_secs(10),
+            1 << 20,
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.exit_code, Some(0), "{}", c.stderr);
+        let path = c
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("path="))
+            .expect("path line")
+            .to_owned();
+        assert!(path.ends_with("/AuthKey_TEST.p8"), "{path}");
+        for line in PEM.lines().filter(|l| !l.starts_with("-----")) {
+            assert!(!c.stdout.contains(line), "{}", c.stdout);
+        }
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, PEM);
+        assert!(!c.stdout.contains(&b64[10..60]), "{}", c.stdout);
+        assert!(c.stdout.contains("[darkey:APPLE_KEY]"), "{}", c.stdout);
+        let dir = std::path::Path::new(&path).parent().unwrap();
+        assert!(!dir.exists(), "{} still exists", dir.display());
     }
 
     #[tokio::test]

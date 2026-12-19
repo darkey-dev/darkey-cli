@@ -2,6 +2,8 @@
 
 pub mod client;
 pub mod config;
+pub mod duration;
+pub mod files;
 pub mod mask;
 pub mod mcp;
 pub mod proxy;

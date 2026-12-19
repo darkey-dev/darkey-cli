@@ -17,7 +17,8 @@ use serde::Deserialize;
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use crate::client::DarkeyClient;
+use crate::client::{DarkeyClient, NoAccess};
+use crate::duration::{MAX_TTL_SECS, MIN_TTL_SECS};
 use crate::proxy::{Proxy, SecretSource};
 use crate::run::run_captured;
 
@@ -57,6 +58,25 @@ pub struct RunArgs {
     cwd: Option<String>,
     /// Kill the command after this many seconds (default 120, max 1800).
     timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RequestAccessArgs {
+    /// Project id or name to ask for.
+    project: String,
+    /// Shown to the owner in a popup and kept in the audit log. Say honestly and specifically
+    /// what you will do, for which task the user gave you, with which secret(s). One or two
+    /// sentences, plain text. Never include a secret value.
+    reason: String,
+    /// How long access lasts if approved, in seconds (default 3600, min 60, max 86400). Ask
+    /// for the shortest duration that covers the task.
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AccessStatusArgs {
+    /// Request id returned by request_access.
+    id: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -100,6 +120,29 @@ impl DarkeyMcp {
         }
     }
 
+    /// Resolves a project's secrets; a refusal for lack of access says how to ask for it.
+    async fn resolve(
+        &self,
+        project: &str,
+        only: &[String],
+    ) -> Result<crate::secrets::Resolved, CallToolResult> {
+        self.ctx
+            .client
+            .resolve(&self.ctx.token, project, only)
+            .await
+            .map_err(|e| {
+                if e.is::<NoAccess>() {
+                    failure(format!(
+                        "{e}. If the task the user gave you really needs this project, call \
+                         request_access with an honest, specific reason; otherwise stop and tell \
+                         the user."
+                    ))
+                } else {
+                    failure(e.to_string())
+                }
+            })
+    }
+
     fn project(&self, p: Option<String>) -> Result<String, CallToolResult> {
         p.or_else(|| self.ctx.default_project.clone())
             .ok_or_else(|| {
@@ -111,7 +154,7 @@ impl DarkeyMcp {
 #[tool_router]
 impl DarkeyMcp {
     #[tool(
-        description = "List the names of the secrets available in a project, and the HTTP proxy routes. Never returns values."
+        description = "List the secrets available in a project (name, kind \"text\" or \"file\", and the file name for file secrets) and the HTTP proxy routes. Never returns values."
     )]
     async fn list_secrets(
         &self,
@@ -121,15 +164,21 @@ impl DarkeyMcp {
             Ok(p) => p,
             Err(e) => return Ok(e),
         };
-        let secrets = match self
-            .ctx
-            .client
-            .resolve(&self.ctx.token, &project, &[])
-            .await
-        {
+        let resolved = match self.resolve(&project, &[]).await {
             Ok(s) => s,
-            Err(e) => return Ok(failure(e.to_string())),
+            Err(e) => return Ok(e),
         };
+        let mut secrets: Vec<_> =
+            resolved
+                .secrets
+                .names()
+                .into_iter()
+                .map(|name| json!({ "name": name, "kind": "text" }))
+                .chain(resolved.files.iter().map(
+                    |(name, f)| json!({ "name": name, "kind": "file", "filename": f.filename }),
+                ))
+                .collect();
+        secrets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         let routes: Vec<_> = self
             .ctx
             .proxy
@@ -144,12 +193,12 @@ impl DarkeyMcp {
                 })
             })
             .collect();
-        let out = json!({ "project": project, "secrets": secrets.names(), "http_routes": routes });
+        let out = json!({ "project": project, "secrets": secrets, "http_routes": routes });
         Ok(text(serde_json::to_string_pretty(&out).unwrap_or_default()))
     }
 
     #[tool(
-        description = "Run a shell command with the project's secrets in its environment. Returns exit code and output; any secret value in the output (also base64 or URL-encoded) is replaced by [darkey:NAME]."
+        description = "Run a shell command with the project's secrets in its environment. Text secrets are env vars holding the value; file secrets (kind \"file\", e.g. a .p8 or .pem key) are env vars holding the absolute path of a private temporary copy that is deleted when the command ends: pass the path to the tool that needs it, never print the file. Returns exit code and output; any secret value or text file content in the output (also base64 or URL-encoded) is replaced by [darkey:NAME]."
     )]
     async fn run_with_secrets(
         &self,
@@ -160,14 +209,9 @@ impl DarkeyMcp {
             Err(e) => return Ok(e),
         };
         let only = args.only.unwrap_or_default();
-        let secrets = match self
-            .ctx
-            .client
-            .resolve(&self.ctx.token, &project, &only)
-            .await
-        {
+        let secrets = match self.resolve(&project, &only).await {
             Ok(s) => s,
-            Err(e) => return Ok(failure(e.to_string())),
+            Err(e) => return Ok(e),
         };
         let timeout = args
             .timeout_secs
@@ -191,6 +235,64 @@ impl DarkeyMcp {
                 });
                 Ok(text(serde_json::to_string_pretty(&out).unwrap_or_default()))
             }
+            Err(e) => Ok(failure(e.to_string())),
+        }
+    }
+
+    #[tool(
+        description = "Ask the Darkey owner for access to a project this agent cannot use (never granted, or a temporary grant expired). The owner sees a blocking Yes/No popup with your reason. Use it only when the task the user gave you truly needs that project, after a call failed for lack of access. The reason must be honest and specific: what you will do, for which task, with which secret(s); no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per project, at most 3 in total."
+    )]
+    async fn request_access(
+        &self,
+        Parameters(args): Parameters<RequestAccessArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let ttl = args.ttl_secs.unwrap_or(3600);
+        if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl) {
+            return Ok(failure("ttl_secs must be between 60 and 86400"));
+        }
+        match self
+            .ctx
+            .client
+            .request_access(&self.ctx.token, &args.project, &args.reason, ttl)
+            .await
+        {
+            Ok(r) => {
+                let out = json!({
+                    "id": r.id,
+                    "status": r.status,
+                    "expires_at": r.expires_at,
+                    "next": "Tell the user a request is waiting for them in the Darkey app, then poll access_status every few seconds until it is no longer pending (at most 10 minutes).",
+                });
+                Ok(text(serde_json::to_string_pretty(&out).unwrap_or_default()))
+            }
+            Err(e) => Ok(failure(e.to_string())),
+        }
+    }
+
+    #[tool(
+        description = "Status of an access request made with request_access: pending, approved (with granted_until, null for permanent), denied or expired. Poll every few seconds, not in a tight loop. On approved, retry the call that failed. On denied, the decision is final for this task: stop that part, tell the user, never work around it. On expired, the owner did not answer: tell the user."
+    )]
+    async fn access_status(
+        &self,
+        Parameters(args): Parameters<AccessStatusArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        match self
+            .ctx
+            .client
+            .access_status(&self.ctx.token, &args.id)
+            .await
+        {
+            Ok(st) => Ok(text(serde_json::to_string_pretty(&st).unwrap_or_default())),
+            Err(e) => Ok(failure(e.to_string())),
+        }
+    }
+
+    #[tool(
+        description = "This agent's name and the projects it may use now (id, name, expires_at: unix time a temporary grant ends, null when permanent). Never returns secrets."
+    )]
+    async fn whoami(&self) -> Result<CallToolResult, ErrorData> {
+        match self.ctx.client.me(&self.ctx.token).await {
+            Ok(me) => Ok(text(serde_json::to_string_pretty(&me).unwrap_or_default())),
             Err(e) => Ok(failure(e.to_string())),
         }
     }
@@ -287,10 +389,12 @@ impl ServerHandler for DarkeyMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("darkey", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Darkey lets you use secrets (API keys) without seeing them. Prefer \
+                "Darkey lets you use secrets (API keys, key files) without seeing them. Prefer \
                  http_request_with_secret for HTTP APIs; use run_with_secrets for commands that \
-                 read keys from the environment. Values are never returned: they appear as \
-                 [darkey:NAME].",
+                 read keys from the environment or need a key file (file secrets are paths). \
+                 Values are never returned: they appear as [darkey:NAME]. Without access to a \
+                 project, request_access asks the owner, with an honest, specific reason; a \
+                 denial is final.",
             )
     }
 }

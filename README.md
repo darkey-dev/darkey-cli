@@ -2,9 +2,10 @@
 
 La CLI `darkey`, en Rust. Elle permet à un agent IA d'**utiliser** des secrets (clés d'API, tokens) stockés dans [`darkey-api`](https://github.com/darkey-dev/darkey-api) **sans jamais les voir** :
 
-- `darkey run` injecte les secrets dans l'environnement d'un processus enfant et masque sa sortie ;
+- `darkey run` injecte les secrets dans l'environnement d'un processus enfant et masque sa sortie ; les secrets fichiers (`.p8`, `.p12`, `.pem`…) lui sont passés sous forme de chemin ;
 - `darkey proxy` est un proxy HTTP local qui ajoute la clé aux requêtes vers des hôtes autorisés (mode recommandé) ;
-- `darkey mcp` expose ces deux mécanismes comme outils MCP (Claude, Cursor…).
+- `darkey mcp` expose ces mécanismes comme outils MCP (Claude, Cursor…) ;
+- `darkey request` demande au propriétaire l'accès à un projet ; il répond Oui/Non dans une fenêtre de l'app desktop.
 
 Conception : voir `docs/DESIGN.md` dans `darkey-core` (sections 5 et 6). Licence : MIT.
 
@@ -56,6 +57,21 @@ darkey run --only OPENAI_API_KEY -- npm test
 - Les sorties standard et d'erreur de l'enfant passent par un **filtre de masquage** : toute occurrence d'une valeur, de son encodage base64 (standard ou URL, avec ou sans `=`, y compris au milieu d'un texte encodé comme `user:CLE` dans un en-tête `Basic`) ou de son encodage URL (`%2B`, `%2b`, `+` pour l'espace) est remplacée par `[darkey:NOM]`. Une valeur coupée entre deux écritures est quand même masquée.
 - Le code de sortie de l'enfant est renvoyé tel quel ; s'il est tué par un signal, `darkey` sort avec `128 + signal`, comme un shell. `SIGTERM`, `SIGHUP`, `SIGUSR1/2` sont relayés à l'enfant ; `Ctrl-C` lui parvient directement par le terminal.
 - Les variables `DARKEY_*` sont retirées de l'environnement de l'enfant.
+- Si le token d'agent n'a pas (ou plus) accès au projet, `darkey run` sort avec le code 1 et propose la commande `darkey request --project … --reason "…" --wait` (voir plus bas).
+
+### Secrets fichiers (`.p8`, `.p12`, `.pem`, JSON de compte de service…)
+
+Un secret de type `file` est écrit dans un **dossier temporaire privé** (`0700`, dans `$XDG_RUNTIME_DIR` s'il existe, sinon le dossier temporaire du système), sous son nom de fichier d'origine, avec les droits `0600`. La variable d'environnement du même nom contient son **chemin absolu** :
+
+```bash
+darkey run --project ios -- sh -c 'xcrun notarytool submit App.zip --key "$ASC_API_KEY" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID"'
+# ASC_API_KEY=/run/user/1000/darkey-run-XXXX/AuthKey_ABC123.p8
+```
+
+- Si deux secrets ont le même nom de fichier, chacun est placé dans un sous-dossier à son nom (`…/APNS_KEY/AuthKey.p8`).
+- Le dossier est **supprimé** (fichiers écrasés par des zéros puis effacés) dès que l'enfant se termine, y compris s'il est tué par un signal, si `darkey` reçoit `SIGTERM`/`SIGINT` (relayé à l'enfant, puis nettoyage) ou en cas de panique. Un `SIGKILL` de `darkey` lui-même ne laisse pas le temps de nettoyer : `$XDG_RUNTIME_DIR` est vidé à la déconnexion.
+- `--only` s'applique aussi aux fichiers.
+- **Masquage** : si le contenu est du texte UTF-8 d'au moins 8 octets (PEM, JSON…), le contenu entier, chaque ligne d'au moins 16 caractères (sauf les lignes `-----BEGIN/END …-----`, publiques) et leurs encodages sont masqués comme une valeur texte. Pour tout fichier, texte ou binaire, son encodage base64 est masqué, en entier et découpé en lignes de 76 (`base64`) et 64 (`openssl base64`) caractères.
 
 ## `darkey proxy` (recommandé)
 
@@ -102,6 +118,7 @@ Règles appliquées :
 - Les réponses (corps et en-têtes) sont masquées comme pour `darkey run`. Les réponses compressées (gzip, br, deflate, zstd) sont décompressées pour pouvoir être masquées ; un autre encodage est refusé.
 - Le proxy n'écoute que sur une adresse de bouclage, exige un en-tête `Host` local (contre le DNS rebinding) et refuse les requêtes de navigateur venant d'une autre origine.
 - Les secrets sont redemandés à l'API à chaque requête : une révocation du token d'agent prend effet immédiatement.
+- **Seuls les secrets texte** sont injectables dans un en-tête. Les secrets fichiers sont ignorés par le proxy ; une route qui en référence un renvoie une erreur. Pour un fichier, utiliser `darkey run`.
 
 ## `darkey mcp`
 
@@ -117,13 +134,37 @@ ou, dans un fichier de configuration MCP :
 { "mcpServers": { "darkey": { "command": "darkey", "args": ["mcp", "--project", "6d0c2a4e-…"] } } }
 ```
 
-| Outil | Rôle |
-|---|---|
-| `list_secrets` | Noms des secrets du projet et routes du proxy. **Jamais de valeurs.** |
-| `run_with_secrets` | Lance une commande shell avec les secrets dans son environnement ; renvoie le code de sortie et la sortie masquée (limite de temps, sortie plafonnée à 256 Kio). |
-| `http_request_with_secret` | Requête HTTP via la logique du proxy (`path` = préfixe de route + chemin, ex. `/openai/v1/models`) ; réponse masquée. |
+| Outil | Arguments | Rôle |
+|---|---|---|
+| `list_secrets` | `project?` | Secrets du projet (`name`, `kind` = `text` ou `file`, `filename` pour un fichier) et routes du proxy. **Jamais de valeurs.** |
+| `run_with_secrets` | `command`, `project?`, `only?`, `cwd?`, `timeout_secs?` | Lance une commande shell avec les secrets dans son environnement (fichiers = chemins, comme `darkey run`) ; renvoie le code de sortie et la sortie masquée (limite de temps, sortie plafonnée à 256 Kio). |
+| `http_request_with_secret` | `path`, `method?`, `headers?`, `body?`, `project?` | Requête HTTP via la logique du proxy (`path` = préfixe de route + chemin, ex. `/openai/v1/models`) ; réponse masquée. |
+| `request_access` | `project`, `reason`, `ttl_secs?` (3600, 60 à 86400) | Demande l'accès à un projet au propriétaire ; renvoie `id`, `status` (`pending`) et `expires_at`. |
+| `access_status` | `id` | `pending`, `approved` (avec `granted_until`), `denied` ou `expired`. |
+| `whoami` | — | Nom de l'agent et projets utilisables (`expires_at` d'un accès temporaire). |
 
-Aucun outil ne renvoie une valeur en clair.
+Aucun outil ne renvoie une valeur en clair. Quand un outil échoue faute d'accès, son message indique d'utiliser `request_access`. Les descriptions des outils demandent au modèle une raison honnête et précise, et précisent qu'un refus est définitif.
+
+## Demander un accès (`darkey me`, `darkey request`)
+
+Un token d'agent n'accède qu'aux projets que le propriétaire lui a attribués. Pour un autre projet, ou quand un accès temporaire a expiré, l'agent **demande** : le propriétaire voit une grande fenêtre bloquante dans l'app desktop (agent, projet, raison, durée) et clique **Refuser** ou **Autoriser**.
+
+```bash
+darkey me
+# agent:    ci (3b1f…)
+# projects:
+#   ios      6d0c…  permanent
+#   billing  91aa…  until 1766150000 (in 42m)
+
+darkey request --project billing --reason "Synchroniser les prix Stripe demandés par l'utilisateur (STRIPE_SECRET_KEY)." --ttl 30m --wait
+```
+
+- `--project` : identifiant **ou nom** du projet (par défaut, celui de la configuration).
+- `--reason` : 1 à 500 caractères, affichés tels quels au propriétaire et conservés dans le journal d'audit. Ne jamais y mettre de secret.
+- `--ttl` : durée de l'accès s'il est accordé : `30m`, `1h`, `2h30m`, `1d` ou un nombre de secondes, de 1 min à 24 h (défaut `1h`).
+- Sans `--wait` : affiche `<id>\tpending` et rend la main. `darkey request --id <id>` affiche ensuite l'état, `darkey request --id <id> --wait` l'attend.
+- Avec `--wait` : interroge l'API toutes les 2 s jusqu'à la réponse, au plus jusqu'à l'expiration de la demande (10 min). Un indicateur s'affiche sur la sortie d'erreur si c'est un terminal. Codes de sortie : **0** accordé (affiche `approved\tuntil …` ou `permanent`), **3** refusé, **4** expiré sans réponse, **1** erreur.
+- Erreurs : projet inconnu (404), accès déjà présent ou demande déjà en attente pour ce projet (409), déjà 3 demandes en attente (429), token d'agent révoqué ou expiré (401).
 
 ## Commandes propriétaire (facultatif)
 
@@ -132,11 +173,12 @@ L'app desktop est l'outil principal du propriétaire ; ces commandes dépannent 
 ```bash
 darkey owner init | unlock | lock     # session propriétaire (12 h), mot de passe demandé sans écho
 darkey projects list | create NOM | delete ID
-darkey secrets list --project ID
+darkey secrets list --project ID      # nom, type (text/file), nom de fichier, taille, date
 printf %s "$VALEUR" | darkey secrets set --project ID NOM   # ou saisie masquée
+darkey secrets set --project ID ASC_API_KEY --file ./AuthKey_ABC123.p8 [--filename AuthKey.p8]   # secret fichier, 1 Mio max
 darkey secrets rm --project ID NOM
 darkey agents create --name ci --project ID [--ttl-secs 86400]   # token affiché une seule fois
-darkey agents list | revoke ID
+darkey agents list | revoke ID        # list : projets avec la fin des accès temporaires
 ```
 
 Il n'y a volontairement pas de commande pour afficher la valeur d'un secret.
@@ -153,6 +195,7 @@ Ce qu'elle **ne garantit pas** (à lire avant de choisir un mode) :
 
 - **`darkey run` ne protège pas d'un programme malveillant.** Le processus enfant a les secrets dans son environnement : il peut les lire, les écrire dans un fichier, les envoyer sur le réseau ou les afficher sous une forme que le filtre ne reconnaît pas (hexadécimal, inversée, chiffrée, caractère par caractère sur plusieurs lignes…). Le masquage évite les fuites **accidentelles** (logs, `env`, messages d'erreur), pas les fuites volontaires. Il en va de même pour l'outil MCP `run_with_secrets`. C'est pourquoi **le proxy est le mode recommandé**.
 - **Même utilisateur système = même accès.** Le fichier de configuration contient le token d'agent ; tout processus qui tourne sous le même utilisateur peut le lire et appeler l'API lui-même. Pour une vraie séparation, faites tourner l'agent sous un autre utilisateur (ou dans un conteneur / bac à sable) que `darkey proxy`.
+- **Un secret fichier est sur le disque pendant la commande** (dossier `0700`, fichier `0600`) : l'enfant, et tout processus du même utilisateur, peut le lire ou le copier. Son contenu n'est masqué que s'il est affiché sous une forme reconnue (texte, lignes, base64).
 - **Le proxy n'authentifie pas ses clients** : tout processus local peut s'en servir pour faire des requêtes avec la clé (sans la voir). L'agent peut donc consommer le quota d'une API autorisée.
 - **Masquage, cas limites** : les formes encodées de moins de 8 caractères ne sont pas masquées (trop de faux positifs) ; avec un secret au milieu d'un texte base64, quelques caractères de bord peuvent rester visibles ; une sortie qui se termine par le début possible d'un secret est retenue jusqu'à la suite ou la fin du processus.
 - **Mémoire** : les valeurs sont dans des types effacés à la libération (`zeroize`) quand c'est possible, mais des copies existent dans les tampons HTTP, l'automate de recherche et l'environnement de l'enfant. Un attaquant root sur la machine est hors périmètre.
@@ -166,4 +209,4 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Les tests d'intégration démarrent le vrai routeur de `darkey-api` en TLS dans le processus de test, puis lancent le binaire `darkey` contre lui (`login` → `run` → sortie masquée, proxy, MCP). `darkey-api` et `darkey-core` sont récupérés par git : tant que les dépôts sont privés, définir `CARGO_NET_GIT_FETCH_WITH_CLI=true` avec des identifiants git valides.
+Les tests d'intégration démarrent le vrai routeur de `darkey-api` en TLS dans le processus de test, puis lancent le binaire `darkey` contre lui (`login` → `run` → sortie masquée, secrets fichiers, demandes d'accès accordées et refusées, proxy, MCP). `darkey-api` et `darkey-core` sont récupérés par git : tant que les dépôts sont privés, définir `CARGO_NET_GIT_FETCH_WITH_CLI=true` avec des identifiants git valides.

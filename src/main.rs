@@ -1,15 +1,20 @@
-//! `darkey` CLI: `run`, local injection proxy, MCP server, and a few owner commands.
+//! `darkey` CLI: `run`, local injection proxy, MCP server, access requests, and a few owner
+//! commands.
 
 use std::io::{IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
-use darkey_cli::client::DarkeyClient;
+use darkey_cli::client::{ApiError, DarkeyClient, NoAccess};
 use darkey_cli::config::{self, Config};
+use darkey_cli::duration::{format_duration, parse_ttl};
 use darkey_cli::proxy::{Proxy, RouteTable, SecretSource};
 use darkey_cli::{mcp, proxy, run};
 use reqwest::Method;
@@ -67,7 +72,31 @@ enum Command {
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
-    /// Local HTTP proxy that adds credentials to requests for allowlisted hosts
+    /// Show this agent and the projects it may use now, with when temporary grants end
+    Me,
+    /// Ask the owner for access to a project; they answer Yes/No in the Darkey desktop app.
+    ///
+    /// With --wait, exits 0 when approved, 3 when denied, 4 when the request expired.
+    Request {
+        /// Project id or name [default: from the configuration]
+        #[arg(long, conflicts_with = "id")]
+        project: Option<String>,
+        /// Why you need it: what you will do, for which task, with which secrets (1-500 chars).
+        /// The owner reads it in the popup.
+        #[arg(long, required_unless_present = "id", conflicts_with = "id")]
+        reason: Option<String>,
+        /// How long access lasts if approved: 30m, 1h, 2h30m, 1d, or seconds (1m to 24h)
+        #[arg(long, default_value = "1h", value_parser = parse_ttl, conflicts_with = "id")]
+        ttl: u64,
+        /// Wait for the owner's answer (at most until the request expires, 10 minutes)
+        #[arg(long)]
+        wait: bool,
+        /// Check (or, with --wait, wait for) an existing request instead of creating one
+        #[arg(long, value_name = "REQUEST_ID")]
+        id: Option<String>,
+    },
+    /// Local HTTP proxy that adds credentials to requests for allowlisted hosts (text secrets
+    /// only)
     Proxy {
         #[arg(long, default_value = "127.0.0.1:7777")]
         listen: SocketAddr,
@@ -75,7 +104,8 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
-    /// MCP server over stdio (list_secrets, run_with_secrets, http_request_with_secret)
+    /// MCP server over stdio (list_secrets, run_with_secrets, http_request_with_secret,
+    /// request_access, access_status, whoami)
     Mcp {
         /// Default project id for the tools [default: from the configuration]
         #[arg(long)]
@@ -119,11 +149,17 @@ enum SecretsCmd {
         project: Option<String>,
     },
     /// Set a secret. The value is read from standard input or a hidden prompt, never from
-    /// the command line.
+    /// the command line; with --file, the secret is that file (.p8, .p12, .pem..., 1 MiB max).
     Set {
         #[arg(long)]
         project: Option<String>,
         name: String,
+        /// Store this file as a file secret; `darkey run` gives it to commands as a path
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// File name the secret is written under [default: the name of --file]
+        #[arg(long, requires = "file")]
+        filename: Option<String>,
     },
     Rm {
         #[arg(long)]
@@ -241,6 +277,40 @@ fn read_value(prompt: &str) -> Result<Zeroizing<String>> {
     let trimmed = s.strip_suffix('\n').unwrap_or(&s);
     let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
     Ok(Zeroizing::new(trimmed.to_owned()))
+}
+
+/// Same limit as darkey-api.
+const MAX_FILE_BYTES: usize = 1024 * 1024;
+
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// `permanent`, or when a grant ends relative to now.
+fn grant_end(expires_at: Option<i64>) -> String {
+    match expires_at {
+        None => "permanent".into(),
+        Some(t) => {
+            let left = t - unix_now();
+            if left > 0 {
+                format!("until {t} (in {})", format_duration(left as u64))
+            } else {
+                format!("ended at {t}")
+            }
+        }
+    }
 }
 
 fn print_rows(v: &Value, cols: &[&str]) {
@@ -432,9 +502,62 @@ async fn owner_resources(s: &Settings, cmd: Command) -> Result<()> {
             let v = client
                 .call(Method::GET, &format!("/v1/projects/{p}/secrets"), t, None)
                 .await?;
-            print_rows(&v, &["name", "updated_at"]);
+            for row in v.as_array().into_iter().flatten() {
+                let kind = row["kind"].as_str().unwrap_or("text");
+                let size = row["size"].as_u64().map(human_size);
+                println!(
+                    "{}\t{kind}\t{}\t{}\t{}",
+                    row["name"].as_str().unwrap_or_default(),
+                    row["filename"].as_str().unwrap_or("-"),
+                    size.as_deref().unwrap_or("-"),
+                    row["updated_at"],
+                );
+            }
         }
-        Command::Secrets(SecretsCmd::Set { project, name }) => {
+        Command::Secrets(SecretsCmd::Set {
+            project,
+            name,
+            file: Some(path),
+            filename,
+        }) => {
+            let p = s.project(project)?;
+            let filename = match filename {
+                Some(f) => f,
+                None => path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .context("cannot take a file name from the path: pass --filename")?
+                    .to_owned(),
+            };
+            let len = std::fs::metadata(&path)
+                .with_context(|| format!("reading {}", path.display()))?
+                .len();
+            if len > MAX_FILE_BYTES as u64 {
+                bail!("{} is larger than 1 MiB", path.display());
+            }
+            let content = Zeroizing::new(
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+            );
+            let b64 = Zeroizing::new(STANDARD.encode(&*content));
+            client
+                .call(
+                    Method::PUT,
+                    &format!("/v1/projects/{p}/secrets/{name}"),
+                    t,
+                    Some(json!({ "kind": "file", "filename": filename, "content_b64": b64.as_str() })),
+                )
+                .await?;
+            eprintln!(
+                "{name} saved as file {filename} ({}).",
+                human_size(content.len() as u64)
+            );
+        }
+        Command::Secrets(SecretsCmd::Set {
+            project,
+            name,
+            file: None,
+            ..
+        }) => {
             let p = s.project(project)?;
             let value = read_value(&format!("Value for {name}: "))?;
             client
@@ -460,7 +583,44 @@ async fn owner_resources(s: &Settings, cmd: Command) -> Result<()> {
         }
         Command::Agents(AgentsCmd::List) => {
             let v = client.call(Method::GET, "/v1/agents", t, None).await?;
-            print_rows(&v, &["id", "name", "projects", "expires_at", "revoked_at"]);
+            for row in v.as_array().into_iter().flatten() {
+                // `grants` lists valid grants with their end; older servers only send `projects`.
+                let projects: Vec<String> = match row["grants"].as_array() {
+                    Some(grants) => grants
+                        .iter()
+                        .map(|g| {
+                            let id = g["project_id"].as_str().unwrap_or_default();
+                            match g["expires_at"].as_i64() {
+                                Some(t) => format!("{id} (until {t})"),
+                                None => id.to_owned(),
+                            }
+                        })
+                        .collect(),
+                    None => row["projects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(str::to_owned))
+                        .collect(),
+                };
+                let cell = |c: &str| match &row[c] {
+                    Value::Null => "-".to_owned(),
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    cell("id"),
+                    cell("name"),
+                    if projects.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        projects.join(",")
+                    },
+                    cell("expires_at"),
+                    cell("revoked_at"),
+                );
+            }
         }
         Command::Agents(AgentsCmd::Create {
             name,
@@ -491,6 +651,140 @@ async fn owner_resources(s: &Settings, cmd: Command) -> Result<()> {
     Ok(())
 }
 
+async fn me(s: &Settings) -> Result<()> {
+    let me = s.client()?.me(&s.agent_token()?).await?;
+    println!("agent:    {} ({})", me.name, me.id);
+    if me.projects.is_empty() {
+        println!("projects: none (ask for one with `darkey request`)");
+    } else {
+        println!("projects:");
+        let width = me.projects.iter().map(|p| p.name.len()).max().unwrap_or(0);
+        for p in &me.projects {
+            println!("  {:width$}  {}  {}", p.name, p.id, grant_end(p.expires_at));
+        }
+    }
+    Ok(())
+}
+
+/// Exit codes of `darkey request --wait`.
+const EXIT_DENIED: i32 = 3;
+const EXIT_EXPIRED: i32 = 4;
+const POLL_EVERY: Duration = Duration::from_secs(2);
+/// A pending request expires after 10 minutes on the server; never wait longer than that.
+const MAX_WAIT_SECS: i64 = 600;
+
+async fn request(
+    s: &Settings,
+    project: Option<String>,
+    reason: Option<String>,
+    ttl: u64,
+    wait: bool,
+    id: Option<String>,
+) -> Result<i32> {
+    let client = s.client()?;
+    let token = s.agent_token()?;
+    let (id, deadline) = match id {
+        Some(id) => (id, unix_now() + MAX_WAIT_SECS),
+        None => {
+            let project = s.project(project)?;
+            let reason = reason.context("--reason is required")?;
+            let created = client
+                .request_access(&token, &project, &reason, ttl)
+                .await?;
+            eprintln!(
+                "Access request sent for project {project} ({} once approved). The owner answers in the Darkey desktop app.",
+                format_duration(ttl)
+            );
+            if !wait {
+                println!("{}\t{}", created.id, created.status);
+                eprintln!(
+                    "Check it with `darkey request --id {} [--wait]`.",
+                    created.id
+                );
+                return Ok(0);
+            }
+            eprintln!("Request id: {}", created.id);
+            (
+                created.id,
+                created.expires_at.min(unix_now() + MAX_WAIT_SECS),
+            )
+        }
+    };
+    if !wait {
+        let st = client.access_status(&token, &id).await?;
+        println!("{}\t{}", st.id, st.status);
+        if st.status == "approved" {
+            println!("access: {}", grant_end(st.granted_until));
+        }
+        return Ok(0);
+    }
+    let tty = std::io::stderr().is_terminal();
+    let frames = ['|', '/', '-', '\\'];
+    let mut tick = 0usize;
+    let mut failures = 0;
+    let clear = |tty: bool| {
+        if tty {
+            eprint!("\r\x1b[2K");
+        }
+    };
+    loop {
+        let st = match client.access_status(&token, &id).await {
+            Ok(st) => {
+                failures = 0;
+                st
+            }
+            // Keep waiting through a brief network or server hiccup.
+            Err(e) if e.downcast_ref::<ApiError>().is_none() && failures < 3 => {
+                failures += 1;
+                tokio::time::sleep(POLL_EVERY).await;
+                continue;
+            }
+            Err(e) => {
+                clear(tty);
+                return Err(e);
+            }
+        };
+        match st.status.as_str() {
+            "approved" => {
+                clear(tty);
+                println!("approved\t{}", grant_end(st.granted_until));
+                return Ok(0);
+            }
+            "denied" => {
+                clear(tty);
+                println!("denied");
+                eprintln!(
+                    "The owner denied access. This is final for this task: do not ask again unless the user tells you to."
+                );
+                return Ok(EXIT_DENIED);
+            }
+            "expired" => {
+                clear(tty);
+                println!("expired");
+                eprintln!("The owner did not answer in time.");
+                return Ok(EXIT_EXPIRED);
+            }
+            _ => {}
+        }
+        let left = deadline - unix_now();
+        if left <= 0 {
+            clear(tty);
+            println!("expired");
+            eprintln!("No answer before the request expired.");
+            return Ok(EXIT_EXPIRED);
+        }
+        if tty {
+            eprint!(
+                "\r\x1b[2K{} Waiting for the owner's answer in the Darkey app ({} left)",
+                frames[tick % frames.len()],
+                format_duration(left as u64)
+            );
+            tick += 1;
+        }
+        tokio::time::sleep(POLL_EVERY).await;
+    }
+}
+
 fn route_table(s: &Settings) -> Result<RouteTable> {
     RouteTable::new(s.config.proxy.presets.as_deref(), &s.config.proxy.routes)
 }
@@ -514,12 +808,31 @@ async fn real_main(cli: Cli) -> Result<i32> {
         Command::Status => status(&s).await?,
         Command::Run { project, only, cmd } => {
             let project = s.project(project)?;
-            let secrets = s
+            let resolved = match s
                 .client()?
                 .resolve(&s.agent_token()?, &project, &only)
-                .await?;
-            return run::run_streaming(&secrets, &cmd).await;
+                .await
+            {
+                Ok(r) => r,
+                Err(e) if e.is::<NoAccess>() => {
+                    eprintln!("darkey: {e}");
+                    eprintln!(
+                        "hint: ask the owner for access with\n  darkey request --project {project} --reason \"<what you will do, for which task, with which secrets>\" --wait"
+                    );
+                    return Ok(1);
+                }
+                Err(e) => return Err(e),
+            };
+            return run::run_streaming(&resolved, &cmd).await;
         }
+        Command::Me => me(&s).await?,
+        Command::Request {
+            project,
+            reason,
+            ttl,
+            wait,
+            id,
+        } => return request(&s, project, reason, ttl, wait, id).await,
         Command::Proxy { listen, project } => {
             let source = SecretSource::Remote {
                 client: s.client()?,

@@ -322,7 +322,12 @@ impl SecretSource {
                 if names.is_empty() {
                     return Ok(Secrets::default());
                 }
-                client.resolve(token, project, names).await
+                let resolved = client.resolve(token, project, names).await?;
+                // File secrets are paths for `darkey run`, not header values.
+                if let Some(file) = names.iter().find(|n| resolved.files.contains_key(*n)) {
+                    bail!("secret {file} is a file secret; the proxy only injects text secrets");
+                }
+                Ok(resolved.secrets)
             }
             SecretSource::Static(s) => {
                 if let Some(missing) = names.iter().find(|n| s.get(n).is_none()) {

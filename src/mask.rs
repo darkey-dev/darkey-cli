@@ -9,7 +9,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use zeroize::Zeroizing;
 
-use crate::secrets::Secrets;
+use crate::secrets::{Resolved, Secrets};
 
 /// Raw values are always masked; encoded forms only from this length on, because short base64
 /// fragments would match unrelated output.
@@ -39,11 +39,35 @@ impl std::fmt::Debug for Masker {
 
 impl Masker {
     pub fn new(secrets: &Secrets) -> Arc<Self> {
+        Self::build(
+            secrets
+                .iter()
+                .map(|(name, value)| (name, forms(value.as_bytes()))),
+        )
+    }
+
+    /// Masks text secrets as [`Masker::new`] does, plus the contents of file secrets: see
+    /// [`file_forms`].
+    pub fn for_resolved(resolved: &Resolved) -> Arc<Self> {
+        let text = resolved
+            .secrets
+            .iter()
+            .map(|(name, value)| (name, forms(value.as_bytes())));
+        let files = resolved
+            .files
+            .iter()
+            .map(|(name, file)| (name.as_str(), file_forms(&file.content)));
+        Self::build(text.chain(files))
+    }
+
+    fn build<'a>(
+        entries: impl IntoIterator<Item = (&'a str, Vec<Zeroizing<Vec<u8>>>)>,
+    ) -> Arc<Self> {
         let mut patterns: Vec<Zeroizing<Vec<u8>>> = Vec::new();
         let mut replacements = Vec::new();
-        for (name, value) in secrets.iter() {
+        for (name, forms) in entries {
             let label = format!("[darkey:{name}]").into_bytes();
-            for form in forms(value.as_bytes()) {
+            for form in forms {
                 if !patterns.iter().any(|p| **p == *form) {
                     patterns.push(form);
                     replacements.push(label.clone());
@@ -188,6 +212,53 @@ fn forms(value: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
                 push(encoded[start..end].to_vec(), MIN_ENCODED_LEN);
             }
         }
+    }
+    out
+}
+
+/// A line of a text file is masked on its own from this length on, so a partial print (`head`,
+/// `grep`) does not reveal a key; shorter lines are too common to mask.
+const MIN_FILE_LINE_LEN: usize = 16;
+
+/// Byte strings that reveal a file secret. Text files (PEM, JSON...) of at least
+/// [`MIN_ENCODED_LEN`] bytes: the whole content with and without its trailing newline, and each
+/// long enough line, each with its encoded forms as for text secrets. PEM armor lines
+/// (`-----BEGIN ...-----`) are public and left alone. Any file, text or binary: its base64
+/// encoding, whole and as wrapped by `base64` (76 columns) and `openssl base64` (64).
+fn file_forms(content: &[u8]) -> Vec<Zeroizing<Vec<u8>>> {
+    let mut out: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut add = |forms: Vec<Zeroizing<Vec<u8>>>| {
+        for f in forms {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    };
+    if let Ok(text) = std::str::from_utf8(content) {
+        let trimmed = text.trim_end();
+        if trimmed.len() >= MIN_ENCODED_LEN {
+            add(forms(content));
+            add(forms(trimmed.as_bytes()));
+            for line in trimmed.lines().map(str::trim) {
+                let armor = line.starts_with("-----") && line.ends_with("-----");
+                if line.len() >= MIN_FILE_LINE_LEN && !armor {
+                    add(forms(line.as_bytes()));
+                }
+            }
+        }
+    }
+    let b64 = Zeroizing::new(STANDARD.encode(content));
+    if b64.len() >= MIN_ENCODED_LEN {
+        let mut wrapped = vec![Zeroizing::new(b64.as_bytes().to_vec())];
+        for width in [76, 64] {
+            wrapped.extend(
+                b64.as_bytes()
+                    .chunks(width)
+                    .filter(|c| c.len() >= MIN_ENCODED_LEN)
+                    .map(|c| Zeroizing::new(c.to_vec())),
+            );
+        }
+        add(wrapped);
     }
     out
 }
@@ -372,6 +443,73 @@ mod tests {
             out.extend(s.finish());
             assert_eq!(out, expected, "input {:?}", String::from_utf8_lossy(&input));
         }
+    }
+
+    const PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgZmFrZQ\nc29tZS1mYWtlLWtleS1tYXRlcmlhbC0xMjM0NTY3ODkwYWJjZGVm\n-----END PRIVATE KEY-----\n";
+
+    fn with_file(name: &str, content: &[u8]) -> Arc<Masker> {
+        let mut r = Resolved::default();
+        r.files.insert(
+            name.into(),
+            crate::secrets::SecretFile {
+                filename: "AuthKey.p8".into(),
+                content: Zeroizing::new(content.to_vec()),
+            },
+        );
+        Masker::for_resolved(&r)
+    }
+
+    #[test]
+    fn masks_text_file_contents_lines_and_base64() {
+        let m = with_file("APPLE_KEY", PEM.as_bytes());
+        assert_eq!(m.mask_str(PEM), "[darkey:APPLE_KEY]");
+        assert_eq!(m.mask_str(PEM.trim_end()), "[darkey:APPLE_KEY]");
+        let body = PEM.lines().nth(1).unwrap();
+        assert_eq!(
+            m.mask_str(&format!("line: {body}\n")),
+            "line: [darkey:APPLE_KEY]\n"
+        );
+        // Armor lines are public.
+        assert_eq!(
+            m.mask_str("-----BEGIN PRIVATE KEY-----"),
+            "-----BEGIN PRIVATE KEY-----"
+        );
+        let b64 = STANDARD.encode(PEM);
+        assert_eq!(m.mask_str(&b64), "[darkey:APPLE_KEY]");
+        for width in [76, 64] {
+            let wrapped: Vec<String> = b64
+                .as_bytes()
+                .chunks(width)
+                .map(|c| String::from_utf8(c.to_vec()).unwrap())
+                .collect();
+            let out = m.mask_str(&wrapped.join("\n"));
+            assert!(!out.contains(&wrapped[0]), "{out}");
+            assert!(!out.contains(&wrapped[1]), "{out}");
+        }
+        // Streaming across chunk boundaries gives the same result.
+        let input = format!("cat:\n{PEM}done");
+        assert_eq!(
+            stream_in_chunks(&m, input.as_bytes(), 7),
+            m.mask(input.as_bytes())
+        );
+    }
+
+    #[test]
+    fn masks_base64_of_binary_files_only() {
+        let binary: Vec<u8> = (0u8..=255).cycle().take(300).collect();
+        let m = with_file("P12", &binary);
+        let b64 = STANDARD.encode(&binary);
+        assert_eq!(m.mask_str(&b64), "[darkey:P12]");
+        let first_line = &b64[..76];
+        assert_eq!(m.mask_str(first_line), "[darkey:P12]");
+        // Raw binary is not a text pattern.
+        assert_eq!(m.mask(&binary[..20]), binary[..20].to_vec());
+    }
+
+    #[test]
+    fn short_text_files_are_not_masked_raw() {
+        let m = with_file("TINY", b"abc\n");
+        assert_eq!(m.mask_str("abc"), "abc");
     }
 
     #[test]

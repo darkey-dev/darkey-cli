@@ -4,14 +4,16 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::secrets::Secrets;
+use crate::secrets::{Resolved, SecretFile, Secrets};
 use crate::tls;
 
 #[derive(Clone)]
@@ -29,7 +31,70 @@ pub struct VaultStatus {
 #[derive(Deserialize)]
 struct ResolveResponse {
     secrets: BTreeMap<String, Zeroizing<String>>,
+    /// Absent from servers that predate file secrets.
+    #[serde(default)]
+    files: BTreeMap<String, ResolvedFile>,
 }
+
+#[derive(Deserialize)]
+struct ResolvedFile {
+    filename: String,
+    content_b64: Zeroizing<String>,
+}
+
+/// `GET /v1/agent/me`: the agent and the projects it may use now.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Me {
+    pub id: String,
+    pub name: String,
+    pub projects: Vec<MeProject>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MeProject {
+    pub id: String,
+    pub name: String,
+    /// Unix time the grant ends; `None` for permanent access.
+    pub expires_at: Option<i64>,
+}
+
+/// An access request just created: `status` is `pending`, `expires_at` is when the owner's
+/// window to answer closes.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreatedRequest {
+    pub id: String,
+    pub status: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccessStatus {
+    pub id: String,
+    /// `pending`, `approved`, `denied` or `expired`.
+    pub status: String,
+    pub project_id: String,
+    /// When an approved grant ends; `None` while not approved, or for permanent access.
+    pub granted_until: Option<i64>,
+}
+
+/// The agent token may not use this project: never assigned, or a temporary grant ended.
+/// Callers add how to ask for access (`darkey request`, or the MCP tool).
+#[derive(Debug)]
+pub struct NoAccess {
+    pub project: String,
+}
+
+impl std::fmt::Display for NoAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this agent token has no access to project {} (never granted, or the grant expired)",
+            self.project
+        )
+    }
+}
+
+impl std::error::Error for NoAccess {}
 
 impl DarkeyClient {
     pub fn new(server: &str, fingerprint: Option<&str>) -> Result<Self> {
@@ -83,8 +148,8 @@ impl DarkeyClient {
         Ok(check(res).await?.json().await?)
     }
 
-    /// `names` empty means every secret of the project the agent may read.
-    pub async fn resolve(&self, token: &str, project: &str, names: &[String]) -> Result<Secrets> {
+    /// `names` empty means every secret of the project the agent may read, text and files.
+    pub async fn resolve(&self, token: &str, project: &str, names: &[String]) -> Result<Resolved> {
         let res = self
             .http
             .post(self.url("/v1/agent/resolve")?)
@@ -99,7 +164,10 @@ impl DarkeyClient {
                 Some(ApiError {
                     status: StatusCode::FORBIDDEN,
                     ..
-                }) => anyhow!("this agent token has no access to project {project}"),
+                }) => NoAccess {
+                    project: project.to_owned(),
+                }
+                .into(),
                 Some(ApiError {
                     status: StatusCode::NOT_FOUND,
                     ..
@@ -109,10 +177,110 @@ impl DarkeyClient {
         let body = Zeroizing::new(res.bytes().await?.to_vec());
         let parsed: ResolveResponse =
             serde_json::from_slice(&body).context("unexpected response from /v1/agent/resolve")?;
-        if let Some(missing) = names.iter().find(|n| !parsed.secrets.contains_key(*n)) {
+        if let Some(missing) = names
+            .iter()
+            .find(|n| !parsed.secrets.contains_key(*n) && !parsed.files.contains_key(*n))
+        {
             bail!("secret {missing} not found in project {project}");
         }
-        Ok(Secrets::from_map(parsed.secrets))
+        let mut files = BTreeMap::new();
+        for (name, f) in parsed.files {
+            let content =
+                Zeroizing::new(STANDARD.decode(f.content_b64.as_bytes()).with_context(|| {
+                    format!("file secret {name}: invalid base64 from the server")
+                })?);
+            files.insert(
+                name,
+                SecretFile {
+                    filename: f.filename,
+                    content,
+                },
+            );
+        }
+        Ok(Resolved {
+            secrets: Secrets::from_map(parsed.secrets),
+            files,
+        })
+    }
+
+    pub async fn me(&self, token: &str) -> Result<Me> {
+        let v = self
+            .call(Method::GET, "/v1/agent/me", Some(token), None)
+            .await
+            .map_err(agent_error)?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/me")
+    }
+
+    /// Asks the owner for access to `project` (id or name) for `ttl_secs` once approved.
+    pub async fn request_access(
+        &self,
+        token: &str,
+        project: &str,
+        reason: &str,
+        ttl_secs: u64,
+    ) -> Result<CreatedRequest> {
+        let body = json!({ "project": project, "reason": reason, "ttl_secs": ttl_secs });
+        let v = self
+            .call(
+                Method::POST,
+                "/v1/agent/access-requests",
+                Some(token),
+                Some(body),
+            )
+            .await
+            .map_err(|e| match e.downcast_ref::<ApiError>() {
+                Some(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => anyhow!("project {project} not found (check its id or name with the user)"),
+                Some(ApiError {
+                    status: StatusCode::CONFLICT,
+                    message,
+                    ..
+                }) if message.contains("pending") => anyhow!(
+                    "a request for project {project} is already pending: wait for the owner's answer"
+                ),
+                Some(ApiError {
+                    status: StatusCode::CONFLICT,
+                    ..
+                }) => anyhow!(
+                    "this agent already has access to project {project} (see `darkey me`); no request needed"
+                ),
+                Some(ApiError {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    retry_after,
+                    ..
+                }) => anyhow!(
+                    "this agent already has 3 pending access requests; wait for the owner to answer them{}",
+                    retry_after
+                        .map(|s| format!(" (the oldest expires in {s} s)"))
+                        .unwrap_or_default()
+                ),
+                _ => agent_error(e),
+            })?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/access-requests")
+    }
+
+    pub async fn access_status(&self, token: &str, id: &str) -> Result<AccessStatus> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            bail!("invalid request id {id:?}");
+        }
+        let v = self
+            .call(
+                Method::GET,
+                &format!("/v1/agent/access-requests/{id}"),
+                Some(token),
+                None,
+            )
+            .await
+            .map_err(|e| match e.downcast_ref::<ApiError>() {
+                Some(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => anyhow!("access request {id} not found (it belongs to another agent, or the id is wrong)"),
+                _ => agent_error(e),
+            })?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/access-requests")
     }
 
     /// Generic JSON call, for owner commands. Responses may contain secrets (`secrets get`).
@@ -139,6 +307,19 @@ impl DarkeyClient {
     }
 }
 
+/// A dead agent token is a setup problem, not something an access request can fix.
+fn agent_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<ApiError>() {
+        Some(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            ..
+        }) => anyhow!(
+            "darkey-api: 401: this agent token is missing, expired or revoked; ask the owner for a new one and run `darkey login`"
+        ),
+        _ => e,
+    }
+}
+
 fn bearer(token: &str) -> Result<HeaderValue> {
     let mut v = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| anyhow!("the token contains invalid characters"))?;
@@ -158,6 +339,8 @@ pub fn is_loopback(host: &str) -> bool {
 pub struct ApiError {
     pub status: StatusCode,
     pub message: String,
+    /// Seconds to wait, from a `429`'s body.
+    pub retry_after: Option<u64>,
 }
 
 impl std::fmt::Display for ApiError {
@@ -180,13 +363,20 @@ async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
     if status.is_success() {
         return Ok(res);
     }
-    let message = res
-        .json::<Value>()
-        .await
-        .ok()
+    let body = res.json::<Value>().await.ok();
+    let message = body
+        .as_ref()
         .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
         .unwrap_or_default();
-    Err(ApiError { status, message }.into())
+    let retry_after = body
+        .as_ref()
+        .and_then(|v| v.get("retry_after").and_then(Value::as_u64));
+    Err(ApiError {
+        status,
+        message,
+        retry_after,
+    }
+    .into())
 }
 
 fn describe_send_error(e: reqwest::Error) -> anyhow::Error {

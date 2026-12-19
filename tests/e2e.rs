@@ -26,6 +26,7 @@ struct Env {
     fingerprint: String,
     project: String,
     agent_token: String,
+    owner: String,
     config: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -96,6 +97,7 @@ async fn start() -> Env {
         fingerprint: tls.fingerprint,
         project,
         agent_token: agent["token"].as_str().unwrap().to_owned(),
+        owner,
         config,
         _dir: dir,
     }
@@ -467,6 +469,9 @@ async fn mcp_tools_never_return_values() {
         "list_secrets",
         "run_with_secrets",
         "http_request_with_secret",
+        "request_access",
+        "access_status",
+        "whoami",
     ] {
         assert!(names.contains(&t), "{names:?}");
     }
@@ -481,7 +486,13 @@ async fn mcp_tools_never_return_values() {
     .await;
     let text = list["result"]["content"][0]["text"].as_str().unwrap();
     let v: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(v["secrets"], json!(["OPENAI_API_KEY", "OTHER"]));
+    assert_eq!(
+        v["secrets"],
+        json!([
+            { "name": "OPENAI_API_KEY", "kind": "text" },
+            { "name": "OTHER", "kind": "text" },
+        ])
+    );
 
     let run = mcp_call(
         &mut lines,
@@ -510,4 +521,445 @@ async fn mcp_tools_never_return_values() {
     )
     .await;
     assert_eq!(http["result"]["isError"], true, "{http}");
+
+    let who = mcp_call(
+        &mut lines,
+        &mut stdin,
+        6,
+        "tools/call",
+        json!({ "name": "whoami", "arguments": {} }),
+    )
+    .await;
+    let text = who["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["name"], "ci");
+    assert_eq!(v["projects"][0]["id"], json!(env.project));
+
+    let other = create_project(&env, "mcp-other", &[("K", "mcp-other-value-123")]).await;
+    let refused = mcp_call(
+        &mut lines,
+        &mut stdin,
+        7,
+        "tools/call",
+        json!({ "name": "run_with_secrets", "arguments": { "command": "true", "project": other } }),
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("request_access"), "{text}");
+
+    let req = mcp_call(
+        &mut lines,
+        &mut stdin,
+        8,
+        "tools/call",
+        json!({ "name": "request_access", "arguments": {
+            "project": "mcp-other", "reason": "Run the e2e suite the user asked for.", "ttl_secs": 600
+        } }),
+    )
+    .await;
+    let text = req["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["status"], "pending", "{v}");
+    let id = v["id"].as_str().unwrap().to_owned();
+    owner_decide(&env, &id, "deny").await;
+    let st = mcp_call(
+        &mut lines,
+        &mut stdin,
+        9,
+        "tools/call",
+        json!({ "name": "access_status", "arguments": { "id": id } }),
+    )
+    .await;
+    let text = st["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["status"], "denied", "{v}");
+    assert_eq!(v["granted_until"], Value::Null);
+}
+
+fn owner_client(env: &Env) -> DarkeyClient {
+    DarkeyClient::new(&env.url, Some(&env.fingerprint)).unwrap()
+}
+
+async fn create_project(env: &Env, name: &str, secrets: &[(&str, &str)]) -> String {
+    let c = owner_client(env);
+    let p = c
+        .call(
+            Method::POST,
+            "/v1/projects",
+            Some(&env.owner),
+            Some(json!({ "name": name })),
+        )
+        .await
+        .unwrap();
+    let id = p["id"].as_str().unwrap().to_owned();
+    for (k, v) in secrets {
+        c.call(
+            Method::PUT,
+            &format!("/v1/projects/{id}/secrets/{k}"),
+            Some(&env.owner),
+            Some(json!({ "value": v })),
+        )
+        .await
+        .unwrap();
+    }
+    id
+}
+
+/// Waits for the agent's pending request on `project_id` to reach the owner; returns its id.
+async fn pending_request(env: &Env, project_id: &str) -> String {
+    let c = owner_client(env);
+    for _ in 0..100 {
+        let list = c
+            .call(
+                Method::GET,
+                "/v1/access-requests?status=pending",
+                Some(&env.owner),
+                None,
+            )
+            .await
+            .unwrap();
+        if let Some(r) = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["project_id"] == json!(project_id))
+        {
+            return r["id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no pending request for {project_id}");
+}
+
+async fn owner_decide(env: &Env, id: &str, decision: &str) {
+    owner_client(env)
+        .call(
+            Method::POST,
+            &format!("/v1/access-requests/{id}/{decision}"),
+            Some(&env.owner),
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+fn spawn_darkey(config: &Path, args: &[&str]) -> tokio::task::JoinHandle<Out> {
+    let config = config.to_owned();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    tokio::spawn(async move {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        darkey(&config, &args, None).await
+    })
+}
+
+fn line_value<'a>(out: &'a str, prefix: &str) -> &'a str {
+    out.lines()
+        .find_map(|l| l.strip_prefix(prefix))
+        .unwrap_or_else(|| panic!("no {prefix} line in {out}"))
+}
+
+const PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgZTJlLWZha2U\nZTJlLWZha2Uta2V5LW1hdGVyaWFsLTAxMjM0NTY3ODlhYmNkZWY\n-----END PRIVATE KEY-----\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_secrets_are_uploaded_and_run_as_paths() {
+    let env = start().await;
+    login(&env).await;
+    // Owner commands read the owner session from the same configuration.
+    let mut cfg = darkey_cli::config::Config::load(&env.config).unwrap();
+    cfg.owner_token = Some(Zeroizing::new(env.owner.clone()));
+    cfg.save(&env.config).unwrap();
+
+    let dir = env.config.parent().unwrap();
+    let key = dir.join("AuthKey_E2E.p8");
+    std::fs::write(&key, PEM).unwrap();
+    let set = darkey(
+        &env.config,
+        &[
+            "secrets",
+            "set",
+            "APPLE_KEY",
+            "--file",
+            key.to_str().unwrap(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    let p12 = dir.join("whatever.bin");
+    std::fs::write(&p12, [0u8, 1, 2, 255, 254]).unwrap();
+    let set = darkey(
+        &env.config,
+        &[
+            "secrets",
+            "set",
+            "SIGNING_P12",
+            "--file",
+            p12.to_str().unwrap(),
+            "--filename",
+            "cert.p12",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(set.code, 0, "{}", set.stderr);
+
+    let list = darkey(&env.config, &["secrets", "list"], None).await;
+    assert_eq!(list.code, 0, "{}", list.stderr);
+    assert!(
+        list.stdout.contains(&format!(
+            "APPLE_KEY\tfile\tAuthKey_E2E.p8\t{} B\t",
+            PEM.len()
+        )),
+        "{}",
+        list.stdout
+    );
+    assert!(
+        list.stdout.contains("SIGNING_P12\tfile\tcert.p12\t5 B\t"),
+        "{}",
+        list.stdout
+    );
+    assert!(
+        list.stdout.contains("OTHER\ttext\t-\t-\t"),
+        "{}",
+        list.stdout
+    );
+
+    let script = r#"
+        echo "path=$APPLE_KEY"
+        echo "p12=$SIGNING_P12"
+        od -An -tu1 "$SIGNING_P12" | tr -s ' ' | sed 's/^ //'
+        cat "$APPLE_KEY"
+        echo "key=$OPENAI_API_KEY"
+    "#;
+    let out = darkey(&env.config, &["run", "--", "sh", "-c", script], None).await;
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_no_secret(&out.stdout);
+    for line in PEM.lines().filter(|l| !l.starts_with("-----")) {
+        assert!(!out.stdout.contains(line), "{}", out.stdout);
+    }
+    assert!(out.stdout.contains("[darkey:APPLE_KEY]"), "{}", out.stdout);
+    assert!(out.stdout.contains("0 1 2 255 254"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("key=[darkey:OPENAI_API_KEY]"),
+        "{}",
+        out.stdout
+    );
+    let path = line_value(&out.stdout, "path=");
+    assert!(path.ends_with("/AuthKey_E2E.p8"), "{path}");
+    assert!(line_value(&out.stdout, "p12=").ends_with("/cert.p12"));
+    let tmp = Path::new(path).parent().unwrap();
+    assert!(!tmp.exists(), "{} was not removed", tmp.display());
+
+    // Also removed when the child is killed by a signal.
+    let killed = darkey(
+        &env.config,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "echo \"path=$APPLE_KEY\"; kill -TERM $$",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(killed.code, 128 + 15);
+    assert!(!Path::new(line_value(&killed.stdout, "path=")).exists());
+
+    // --only applies to file secrets too.
+    let only = darkey(
+        &env.config,
+        &[
+            "run",
+            "--only",
+            "APPLE_KEY",
+            "--",
+            "sh",
+            "-c",
+            "echo \"[${SIGNING_P12:-absent}] [${OTHER:-absent}] [${APPLE_KEY:+set}]\"",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(only.code, 0, "{}", only.stderr);
+    assert_eq!(only.stdout, "[absent] [absent] [set]\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_approved_then_run_works() {
+    let env = start().await;
+    login(&env).await;
+    const BILLING: &str = "billing-secret-value-0987654321";
+    let billing = create_project(&env, "billing", &[("STRIPE_KEY", BILLING)]).await;
+
+    let refused = darkey(
+        &env.config,
+        &["run", "--project", &billing, "--", "true"],
+        None,
+    )
+    .await;
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("no access to project")
+            && refused
+                .stderr
+                .contains(&format!("darkey request --project {billing}"))
+            && refused.stderr.contains("--wait"),
+        "{}",
+        refused.stderr
+    );
+
+    let me = darkey(&env.config, &["me"], None).await;
+    assert_eq!(me.code, 0, "{}", me.stderr);
+    assert!(me.stdout.contains("agent:    ci"), "{}", me.stdout);
+    assert!(me.stdout.contains(&env.project), "{}", me.stdout);
+    assert!(me.stdout.contains("permanent"), "{}", me.stdout);
+    assert!(!me.stdout.contains(&billing), "{}", me.stdout);
+
+    let bad_ttl = darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            "billing",
+            "--reason",
+            "x",
+            "--ttl",
+            "2d",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(bad_ttl.code, 2, "{}", bad_ttl.stderr);
+    let unknown = darkey(
+        &env.config,
+        &["request", "--project", "nope", "--reason", "x"],
+        None,
+    )
+    .await;
+    assert_eq!(unknown.code, 1);
+    assert!(unknown.stderr.contains("not found"), "{}", unknown.stderr);
+    let has = darkey(
+        &env.config,
+        &["request", "--project", "e2e", "--reason", "x"],
+        None,
+    )
+    .await;
+    assert_eq!(has.code, 1);
+    assert!(has.stderr.contains("already has access"), "{}", has.stderr);
+
+    let waiting = spawn_darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            "billing",
+            "--reason",
+            "Sync Stripe prices as the user asked (needs STRIPE_KEY).",
+            "--ttl",
+            "30m",
+            "--wait",
+        ],
+    );
+    let id = pending_request(&env, &billing).await;
+    let again = darkey(
+        &env.config,
+        &["request", "--project", "billing", "--reason", "again"],
+        None,
+    )
+    .await;
+    assert_eq!(again.code, 1);
+    assert!(again.stderr.contains("already pending"), "{}", again.stderr);
+
+    owner_decide(&env, &id, "approve").await;
+    let out = waiting.await.unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.starts_with("approved\tuntil "), "{}", out.stdout);
+    assert!(out.stderr.contains(&id), "{}", out.stderr);
+
+    let st = darkey(&env.config, &["request", "--id", &id], None).await;
+    assert_eq!(st.code, 0, "{}", st.stderr);
+    assert!(
+        st.stdout.starts_with(&format!("{id}\tapproved")),
+        "{}",
+        st.stdout
+    );
+
+    let run = darkey(
+        &env.config,
+        &[
+            "run",
+            "--project",
+            &billing,
+            "--",
+            "sh",
+            "-c",
+            "echo $STRIPE_KEY",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "[darkey:STRIPE_KEY]\n");
+
+    let me = darkey(&env.config, &["me"], None).await;
+    assert!(me.stdout.contains(&billing), "{}", me.stdout);
+    assert!(
+        me.stdout.contains("(in 29m") || me.stdout.contains("(in 30m"),
+        "{}",
+        me.stdout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_denied_exits_3_and_limits_apply() {
+    let env = start().await;
+    login(&env).await;
+    let p1 = create_project(&env, "p1", &[]).await;
+    let waiting = spawn_darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            &p1,
+            "--reason",
+            "Run the tests.",
+            "--wait",
+        ],
+    );
+    let id = pending_request(&env, &p1).await;
+    owner_decide(&env, &id, "deny").await;
+    let out = waiting.await.unwrap();
+    assert_eq!(out.code, 3, "{}", out.stderr);
+    assert_eq!(out.stdout, "denied\n");
+    assert!(out.stderr.contains("final"), "{}", out.stderr);
+    let run = darkey(&env.config, &["run", "--project", &p1, "--", "true"], None).await;
+    assert_eq!(run.code, 1);
+
+    // Without --wait: id and status. At most 3 pending requests per agent.
+    for name in ["p2", "p3", "p4"] {
+        create_project(&env, name, &[]).await;
+        let out = darkey(
+            &env.config,
+            &["request", "--project", name, "--reason", "Run the tests."],
+            None,
+        )
+        .await;
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(
+            out.stdout.trim_end().ends_with("\tpending"),
+            "{}",
+            out.stdout
+        );
+    }
+    create_project(&env, "p5", &[]).await;
+    let out = darkey(
+        &env.config,
+        &["request", "--project", "p5", "--reason", "Run the tests."],
+        None,
+    )
+    .await;
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("3 pending"), "{}", out.stderr);
 }
