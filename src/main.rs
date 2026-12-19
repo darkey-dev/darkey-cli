@@ -75,22 +75,26 @@ enum Command {
     /// Show this agent, the projects it may use now and the single secrets granted to it, with
     /// when temporary grants end
     Me,
-    /// Ask the owner for access to one secret (key) of a project; they answer Yes/No in the
-    /// Darkey desktop app. A yes opens that secret only, never the rest of the project.
+    /// Ask the owner for access to one secret (key) of a project, or to the whole project; they
+    /// answer Yes/No in the Darkey desktop app and choose how long access lasts. A yes for a
+    /// secret opens that secret only, never the rest of the project.
     ///
     /// With --wait, exits 0 when approved, 3 when denied, 4 when the request expired.
     Request {
         /// Project id or name [default: from the configuration]
         #[arg(long, conflicts_with = "id")]
         project: Option<String>,
-        /// Exact name of the secret you need, e.g. STRIPE_KEY. One request per secret.
-        #[arg(long, required_unless_present = "id", conflicts_with = "id")]
+        /// Exact name of the secret you need, e.g. STRIPE_KEY. One request per secret. Prefer
+        /// this: without --secret the request is for the whole project (every secret in it),
+        /// only when the task truly needs many of its keys.
+        #[arg(long, conflicts_with = "id")]
         secret: Option<String>,
         /// Why you need it: what you will do with this secret, for which task (1-500 chars).
         /// The owner reads it in the popup.
         #[arg(long, required_unless_present = "id", conflicts_with = "id")]
         reason: Option<String>,
-        /// How long access lasts if approved: 30m, 1h, 2h30m, 1d, or seconds (1m to 24h)
+        /// How long you suggest access should last: 30m, 1h, 2h30m, 1d, 2w, or seconds (1m to
+        /// 90d). Only a suggestion: the owner chooses the duration when approving
         #[arg(long, default_value = "1h", value_parser = parse_ttl, conflicts_with = "id")]
         ttl: u64,
         /// Wait for the owner's answer (at most until the request expires, 10 minutes)
@@ -711,13 +715,16 @@ async fn request(
         Some(id) => (id, unix_now() + MAX_WAIT_SECS),
         None => {
             let project = s.project(project)?;
-            let secret = secret.context("--secret is required")?;
             let reason = reason.context("--reason is required")?;
             let created = client
-                .request_access(&token, &project, &secret, &reason, ttl)
+                .request_access(&token, &project, secret.as_deref(), &reason, ttl)
                 .await?;
+            let what = match &secret {
+                Some(secret) => format!("{secret} in project {project} (that secret only)"),
+                None => format!("the whole project {project} (every secret in it)"),
+            };
             eprintln!(
-                "Access request sent for {secret} in project {project} ({} once approved, that secret only). The owner answers in the Darkey desktop app.",
+                "Access request sent for {what}, suggesting {}. The owner answers in the Darkey desktop app and chooses the duration.",
                 format_duration(ttl)
             );
             if !wait {
@@ -812,13 +819,18 @@ async fn request(
     }
 }
 
-/// How to use a secret just granted: `run` takes the project id, and only that secret resolves.
+/// How to use what was just granted: `run` takes the project id; for a secret, only that secret
+/// resolves.
 fn print_use_hint(st: &AccessStatus) {
-    if let Some(secret) = &st.secret {
-        eprintln!(
+    match &st.secret {
+        Some(secret) => eprintln!(
             "Use it with: darkey run --project {} --only {secret} -- <command>",
             st.project_id
-        );
+        ),
+        None => eprintln!(
+            "Use it with: darkey run --project {} -- <command>",
+            st.project_id
+        ),
     }
 }
 
@@ -827,7 +839,7 @@ fn no_access_hint(project: &str, e: &NoAccess) -> String {
     let reason = "<what you will do with it, for which task>";
     if e.secrets.is_empty() {
         format!(
-            "hint: ask the owner for the one secret you need (repeat per secret) with\n  darkey request --project {project} --secret <NAME> --reason \"{reason}\" --wait"
+            "hint: ask the owner for the one secret you need (repeat per secret) with\n  darkey request --project {project} --secret <NAME> --reason \"{reason}\" --wait\nonly if the task truly needs many of its secrets, ask for the whole project (omit --secret)"
         )
     } else {
         let lines: Vec<String> = e

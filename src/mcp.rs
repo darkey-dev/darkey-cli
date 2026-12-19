@@ -65,14 +65,17 @@ pub struct RequestAccessArgs {
     /// Project id or name the secret belongs to.
     project: String,
     /// Exact name of the one secret you need, e.g. STRIPE_KEY. An approval opens this secret
-    /// only, never the rest of the project: make one request per secret.
-    secret: String,
+    /// only, never the rest of the project: make one request per secret. Strongly preferred.
+    /// Omit it only when the task truly needs many of the project's keys: the request is then
+    /// for the whole project, every secret in it.
+    secret: Option<String>,
     /// Shown to the owner in a popup and kept in the audit log. Say honestly and specifically
     /// what you will do with this secret, for which task the user gave you. One or two
     /// sentences, plain text. Never include a secret value.
     reason: String,
-    /// How long access to the secret lasts if approved, in seconds (default 3600, min 60, max
-    /// 86400). Ask for the shortest duration that covers the task.
+    /// How long you suggest access should last, in seconds (default 3600, min 60, max 7776000 =
+    /// 90 days). Only a suggestion: the owner chooses the duration when approving. Suggest the
+    /// shortest duration that covers the task.
     ttl_secs: Option<u64>,
 }
 
@@ -251,7 +254,7 @@ impl DarkeyMcp {
     }
 
     #[tool(
-        description = "Ask the Darkey owner for access to ONE secret (key) of a project this agent cannot read (never granted, or a temporary grant expired). A yes opens that secret only, for ttl_secs, never the rest of the project: name the exact secret, and make one request per secret you truly need. The owner sees a blocking Yes/No popup with your reason. Use it only when the task the user gave you truly needs that secret, after a call failed for lack of access. The reason must be honest and specific: what you will do with this secret, for which task; no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per secret, at most 3 in total."
+        description = "Ask the Darkey owner for access to ONE secret (key) of a project this agent cannot read (never granted, or a temporary grant expired). A yes opens that secret only, never the rest of the project: name the exact secret, and make one request per secret you truly need. Prefer this. Omit secret to ask for the WHOLE project (every secret in it) only when the task truly needs many of its keys (e.g. deploying an app that reads its whole configuration); say why in the reason. The owner sees a blocking Yes/No popup with your reason and chooses how long access lasts (1 hour to 90 days); ttl_secs is only your suggestion. Use it only when the task the user gave you truly needs that access, after a call failed for lack of access. The reason must be honest and specific: what you will do with it, for which task; no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per secret (or whole project), at most 3 in total."
     )]
     async fn request_access(
         &self,
@@ -259,7 +262,9 @@ impl DarkeyMcp {
     ) -> Result<CallToolResult, ErrorData> {
         let ttl = args.ttl_secs.unwrap_or(3600);
         if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl) {
-            return Ok(failure("ttl_secs must be between 60 and 86400"));
+            return Ok(failure(format!(
+                "ttl_secs must be between {MIN_TTL_SECS} and {MAX_TTL_SECS}"
+            )));
         }
         match self
             .ctx
@@ -267,7 +272,7 @@ impl DarkeyMcp {
             .request_access(
                 &self.ctx.token,
                 &args.project,
-                &args.secret,
+                args.secret.as_deref(),
                 &args.reason,
                 ttl,
             )
@@ -287,7 +292,7 @@ impl DarkeyMcp {
     }
 
     #[tool(
-        description = "Status of an access request made with request_access: project_id, secret, and status pending, approved (with granted_until, when access to that secret ends), denied or expired. Poll every few seconds, not in a tight loop. On approved, retry the call that failed with project = project_id and only = [secret]: the other secrets of the project stay closed. On denied, the decision is final for this task: stop that part, tell the user, never work around it. On expired, the owner did not answer: tell the user."
+        description = "Status of an access request made with request_access: project_id, secret (null for a whole-project request), and status pending, approved (with granted_until, when the access ends: the owner chose the duration, which may differ from your suggestion), denied or expired. Poll every few seconds, not in a tight loop. On approved, retry the call that failed with project = project_id, and for a secret only = [secret]: the other secrets of the project stay closed. On denied, the decision is final for this task: stop that part, tell the user, never work around it. On expired, the owner did not answer: tell the user."
     )]
     async fn access_status(
         &self,
@@ -410,8 +415,9 @@ impl ServerHandler for DarkeyMcp {
                  http_request_with_secret for HTTP APIs; use run_with_secrets for commands that \
                  read keys from the environment or need a key file (file secrets are paths). \
                  Values are never returned: they appear as [darkey:NAME]. Without access to a \
-                 secret, request_access asks the owner for that one secret, with an honest, \
-                 specific reason; a denial is final.",
+                 secret, request_access asks the owner for that one secret (or, only when the \
+                 task truly needs many keys, the whole project), with an honest, specific \
+                 reason; the owner chooses how long access lasts; a denial is final.",
             )
     }
 }

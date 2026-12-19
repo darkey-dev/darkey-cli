@@ -576,6 +576,66 @@ async fn mcp_tools_never_return_values() {
     assert_eq!(v["status"], "denied", "{v}");
     assert_eq!(v["secret"], "K", "{v}");
     assert_eq!(v["granted_until"], Value::Null);
+
+    // Without secret: the whole project; the owner's duration wins over the suggestion.
+    let req = mcp_call(
+        &mut lines,
+        &mut stdin,
+        10,
+        "tools/call",
+        json!({ "name": "request_access", "arguments": {
+            "project": "mcp-other", "reason": "Deploy the app the user asked for: it reads all its keys.", "ttl_secs": 600
+        } }),
+    )
+    .await;
+    let text = req["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["status"], "pending", "{v}");
+    let id = v["id"].as_str().unwrap().to_owned();
+    owner_approve(&env, &id, Some(28_800)).await;
+    let st = mcp_call(
+        &mut lines,
+        &mut stdin,
+        11,
+        "tools/call",
+        json!({ "name": "access_status", "arguments": { "id": id } }),
+    )
+    .await;
+    let text = st["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["status"], "approved", "{v}");
+    assert_eq!(v["secret"], Value::Null, "{v}");
+    let left = v["granted_until"].as_i64().unwrap() - unix_now();
+    assert!((28_790..=28_800).contains(&left), "{v}");
+    let ran = mcp_call(
+        &mut lines,
+        &mut stdin,
+        12,
+        "tools/call",
+        json!({ "name": "run_with_secrets", "arguments": { "command": "echo $K", "project": other } }),
+    )
+    .await;
+    assert_eq!(ran["result"]["isError"], false, "{ran}");
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// Approves with the duration the owner picked, or the agent's suggestion.
+async fn owner_approve(env: &Env, id: &str, ttl_secs: Option<i64>) {
+    owner_client(env)
+        .call(
+            Method::POST,
+            &format!("/v1/access-requests/{id}/approve"),
+            Some(&env.owner),
+            ttl_secs.map(|t| json!({ "ttl_secs": t })),
+        )
+        .await
+        .unwrap();
 }
 
 fn owner_client(env: &Env) -> DarkeyClient {
@@ -858,24 +918,13 @@ async fn request_approved_then_run_works() {
             "--reason",
             "x",
             "--ttl",
-            "2d",
+            "91d",
         ],
         None,
     )
     .await;
     assert_eq!(bad_ttl.code, 2, "{}", bad_ttl.stderr);
-    let no_secret = darkey(
-        &env.config,
-        &["request", "--project", "billing", "--reason", "x"],
-        None,
-    )
-    .await;
-    assert_eq!(no_secret.code, 2, "{}", no_secret.stderr);
-    assert!(
-        no_secret.stderr.contains("--secret"),
-        "{}",
-        no_secret.stderr
-    );
+    assert!(bad_ttl.stderr.contains("90d"), "{}", bad_ttl.stderr);
     for (project, secret) in [("nope", "STRIPE_KEY"), ("billing", "NOPE")] {
         let unknown = darkey(
             &env.config,
@@ -1100,4 +1149,117 @@ async fn request_denied_exits_3_and_limits_apply() {
     .await;
     assert_eq!(out.code, 1);
     assert!(out.stderr.contains("3 pending"), "{}", out.stderr);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_project_request_owner_picks_the_duration() {
+    let env = start().await;
+    login(&env).await;
+    const A: &str = "deploy-a-value-1234567890";
+    const B: &str = "deploy-b-value-0987654321";
+    let deploy = create_project(&env, "deploy", &[("A_KEY", A), ("B_KEY", B)]).await;
+
+    let refused = darkey(
+        &env.config,
+        &["run", "--project", &deploy, "--", "true"],
+        None,
+    )
+    .await;
+    assert!(
+        refused
+            .stderr
+            .contains("ask for the whole project (omit --secret)"),
+        "{}",
+        refused.stderr
+    );
+
+    let waiting = spawn_darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            "deploy",
+            "--reason",
+            "Deploy the app the user asked for: it reads its whole configuration.",
+            "--ttl",
+            "2w",
+            "--wait",
+        ],
+    );
+    let id = pending_request(&env, &deploy).await;
+    let again = darkey(
+        &env.config,
+        &["request", "--project", "deploy", "--reason", "again"],
+        None,
+    )
+    .await;
+    assert_eq!(again.code, 1);
+    assert!(
+        again
+            .stderr
+            .contains("request for the whole project deploy is already pending"),
+        "{}",
+        again.stderr
+    );
+    owner_approve(&env, &id, Some(28_800)).await;
+    let out = waiting.await.unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains("the whole project deploy (every secret in it), suggesting 14d"),
+        "{}",
+        out.stderr
+    );
+    // The owner's 8 h, not the suggested two weeks.
+    assert!(out.stdout.starts_with("approved\tuntil "), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("(in 8h)") || out.stdout.contains("(in 7h59m"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stderr
+            .contains(&format!("darkey run --project {deploy} -- <command>")),
+        "{}",
+        out.stderr
+    );
+
+    let run = darkey(
+        &env.config,
+        &[
+            "run",
+            "--project",
+            &deploy,
+            "--",
+            "sh",
+            "-c",
+            "echo $A_KEY $B_KEY",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "[darkey:A_KEY] [darkey:B_KEY]\n");
+
+    let me = darkey(&env.config, &["me"], None).await;
+    assert!(me.stdout.contains(&deploy), "{}", me.stdout);
+    assert!(
+        me.stdout.contains("(in 7h59m") || me.stdout.contains("(in 8h)"),
+        "{}",
+        me.stdout
+    );
+
+    let has = darkey(
+        &env.config,
+        &["request", "--project", "deploy", "--reason", "more"],
+        None,
+    )
+    .await;
+    assert_eq!(has.code, 1);
+    assert!(
+        has.stderr
+            .contains("already has access to the whole project deploy"),
+        "{}",
+        has.stderr
+    );
 }

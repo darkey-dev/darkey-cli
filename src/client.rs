@@ -86,10 +86,11 @@ pub struct AccessStatus {
     /// `pending`, `approved`, `denied` or `expired`.
     pub status: String,
     pub project_id: String,
-    /// The secret asked for; `None` only for requests made before per-secret grants.
+    /// The secret asked for; `None` for a whole-project request.
     #[serde(default)]
     pub secret: Option<String>,
-    /// When the granted access to the secret ends; `None` while not approved.
+    /// When the granted access ends (the owner chose the duration); `None` while not approved,
+    /// or when the agent has permanent access to the project anyway.
     pub granted_until: Option<i64>,
 }
 
@@ -253,12 +254,14 @@ impl DarkeyClient {
         &self,
         token: &str,
         project: &str,
-        secret: &str,
+        secret: Option<&str>,
         reason: &str,
         ttl_secs: u64,
     ) -> Result<CreatedRequest> {
-        let body =
-            json!({ "project": project, "secret": secret, "reason": reason, "ttl_secs": ttl_secs });
+        let mut body = json!({ "project": project, "reason": reason, "ttl_secs": ttl_secs });
+        if let Some(secret) = secret {
+            body["secret"] = json!(secret);
+        }
         let v = self
             .call(
                 Method::POST,
@@ -267,25 +270,35 @@ impl DarkeyClient {
                 Some(body),
             )
             .await
-            .map_err(|e| match e.downcast_ref::<ApiError>() {
+            .map_err(|e| {
+                let what = match secret {
+                    Some(secret) => format!("{secret} in project {project}"),
+                    None => format!("the whole project {project}"),
+                };
+                match e.downcast_ref::<ApiError>() {
                 Some(ApiError {
                     status: StatusCode::NOT_FOUND,
                     ..
-                }) => anyhow!(
-                    "project {project} or its secret {secret} not found (check the exact names with the user)"
-                ),
+                }) => match secret {
+                    Some(secret) => anyhow!(
+                        "project {project} or its secret {secret} not found (check the exact names with the user)"
+                    ),
+                    None => anyhow!(
+                        "project {project} not found (check the exact name with the user)"
+                    ),
+                },
                 Some(ApiError {
                     status: StatusCode::CONFLICT,
                     message,
                     ..
                 }) if message.contains("pending") => anyhow!(
-                    "a request for {secret} in project {project} is already pending: wait for the owner's answer"
+                    "a request for {what} is already pending: wait for the owner's answer"
                 ),
                 Some(ApiError {
                     status: StatusCode::CONFLICT,
                     ..
                 }) => anyhow!(
-                    "this agent already has access to {secret} in project {project} (see `darkey me`); no request needed"
+                    "this agent already has access to {what} (see `darkey me`); no request needed"
                 ),
                 Some(ApiError {
                     status: StatusCode::TOO_MANY_REQUESTS,
@@ -298,6 +311,7 @@ impl DarkeyClient {
                         .unwrap_or_default()
                 ),
                 _ => agent_error(e),
+                }
             })?;
         serde_json::from_value(v).context("unexpected response from /v1/agent/access-requests")
     }
