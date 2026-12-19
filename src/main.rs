@@ -75,10 +75,10 @@ enum Command {
     /// Show this agent, the projects it may use now and the single secrets granted to it, with
     /// when temporary grants end
     Me,
-    /// List every project and the names of its secrets (never a value), with the ones you may
-    /// use now. Use it to find the exact name to pass to `darkey request --secret`.
+    /// List every project and the names of its keys (never values), marking the ones this agent
+    /// may already use, to find the exact names to pass to `darkey request`
     Keys {
-        /// Only this project (id or name)
+        /// Only this project (name or id)
         #[arg(long)]
         project: Option<String>,
     },
@@ -88,10 +88,11 @@ enum Command {
     ///
     /// With --wait, exits 0 when approved, 3 when denied, 4 when the request expired.
     Request {
-        /// Project id or name [default: from the configuration]
+        /// Project id or name (see `darkey keys`) [default: from the configuration]
         #[arg(long, conflicts_with = "id")]
         project: Option<String>,
-        /// Exact name of the secret you need, e.g. STRIPE_KEY. One request per secret. Prefer
+        /// Exact name of the secret you need, e.g. STRIPE_KEY (see `darkey keys`). One request
+        /// per secret. Prefer
         /// this: without --secret the request is for the whole project (every secret in it),
         /// only when the task truly needs many of its keys.
         #[arg(long, conflicts_with = "id")]
@@ -121,7 +122,7 @@ enum Command {
         project: Option<String>,
     },
     /// MCP server over stdio (list_secrets, run_with_secrets, http_request_with_secret,
-    /// request_access, access_status, whoami)
+    /// list_keys, request_access, access_status, whoami)
     Mcp {
         /// Default project id for the tools [default: from the configuration]
         #[arg(long)]
@@ -700,48 +701,73 @@ async fn me(s: &Settings) -> Result<()> {
     Ok(())
 }
 
-async fn keys(s: &Settings, only: Option<&str>) -> Result<()> {
+/// `darkey keys`: every project (or one) and its key names, with what this agent may use now.
+async fn keys(s: &Settings, project: Option<String>) -> Result<()> {
     let catalog = s.client()?.catalog(&s.agent_token()?).await?;
-    let projects: Vec<_> = catalog
-        .projects
-        .iter()
-        .filter(|p| only.is_none_or(|o| p.id == o || p.name == o))
-        .collect();
-    if projects.is_empty() {
-        match only {
-            Some(o) => bail!("no project {o}"),
-            None => println!("No project yet."),
+    let projects: Vec<_> = match &project {
+        None => catalog.projects.iter().collect(),
+        Some(wanted) => {
+            let exact: Vec<_> = catalog
+                .projects
+                .iter()
+                .filter(|p| p.id == *wanted || p.name == *wanted)
+                .collect();
+            let found = if exact.is_empty() {
+                catalog
+                    .projects
+                    .iter()
+                    .filter(|p| p.name.eq_ignore_ascii_case(wanted))
+                    .collect()
+            } else {
+                exact
+            };
+            if found.is_empty() {
+                let names: Vec<&str> = catalog.projects.iter().map(|p| p.name.as_str()).collect();
+                bail!(
+                    "no project {wanted}; projects: {}",
+                    if names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        names.join(", ")
+                    }
+                );
+            }
+            found
         }
+    };
+    if projects.is_empty() {
+        println!("No projects in this vault yet.");
         return Ok(());
     }
-    for (i, p) in projects.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
+    let width = projects
+        .iter()
+        .flat_map(|p| p.secrets.iter().map(|k| k.name.len()))
+        .max()
+        .unwrap_or(0);
+    for p in &projects {
         let access = match p.access.as_str() {
-            "project" => format!("whole project, {}", grant_end(p.expires_at)),
-            "keys" => "some keys, granted one by one".into(),
-            _ => "no access".into(),
+            "full" => format!("full access · {}", grant_end(p.expires_at)),
+            "partial" => "some keys".to_owned(),
+            _ => "no access".to_owned(),
         };
         println!("{}  ({})  {access}", p.name, p.id);
         if p.secrets.is_empty() {
-            println!("  (no secrets)");
-            continue;
+            println!("  (no keys)");
         }
-        let width = p.secrets.iter().map(|k| k.name.len()).max().unwrap_or(0);
         for k in &p.secrets {
-            let kind = if k.kind == "file" { " (file)" } else { "" };
-            let state = match (k.access, p.access.as_str()) {
-                (true, "project") => "ok".to_string(),
-                (true, _) => format!("ok, {}", grant_end(k.expires_at)),
-                (false, _) => "ask".to_string(),
+            let kind = if k.kind == "file" { "file" } else { "" };
+            // Under full access every key is usable until the project's end: no need to repeat it.
+            let mark = match (k.access, p.access.as_str()) {
+                (false, _) => String::new(),
+                (true, "full") if k.expires_at == p.expires_at => "✓".to_owned(),
+                (true, _) => format!("✓ {}", grant_end(k.expires_at)),
             };
-            println!("  * {:width$}{kind}  {state}", k.name);
+            let line = format!("  • {:width$}  {kind:4}  {mark}", k.name);
+            println!("{}", line.trim_end());
         }
     }
-    println!();
-    println!(
-        "For a key marked ask: darkey request --project <project> --secret <NAME> --reason \"...\" --wait"
+    eprintln!(
+        "Ask for a key with: darkey request --project <PROJECT> --secret <NAME> --reason \"…\" --wait"
     );
     Ok(())
 }
@@ -892,7 +918,7 @@ fn no_access_hint(project: &str, e: &NoAccess) -> String {
     let reason = "<what you will do with it, for which task>";
     if e.secrets.is_empty() {
         format!(
-            "hint: ask the owner for the one secret you need (repeat per secret) with\n  darkey request --project {project} --secret <NAME> --reason \"{reason}\" --wait\nonly if the task truly needs many of its secrets, ask for the whole project (omit --secret)"
+            "hint: find the exact key names with `darkey keys --project {project}`, then ask the owner for the one secret you need (repeat per secret) with\n  darkey request --project {project} --secret <NAME> --reason \"{reason}\" --wait\nonly if the task truly needs many of its secrets, ask for the whole project (omit --secret)"
         )
     } else {
         let lines: Vec<String> = e
@@ -952,7 +978,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
             return run::run_streaming(&resolved, &cmd).await;
         }
         Command::Me => me(&s).await?,
-        Command::Keys { project } => keys(&s, project.as_deref()).await?,
+        Command::Keys { project } => keys(&s, project).await?,
         Command::Request {
             project,
             secret,

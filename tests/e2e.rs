@@ -469,6 +469,7 @@ async fn mcp_tools_never_return_values() {
         "list_secrets",
         "run_with_secrets",
         "http_request_with_secret",
+        "list_keys",
         "request_access",
         "access_status",
         "whoami",
@@ -493,6 +494,33 @@ async fn mcp_tools_never_return_values() {
             { "name": "OTHER", "kind": "text" },
         ])
     );
+
+    let keys = mcp_call(
+        &mut lines,
+        &mut stdin,
+        30,
+        "tools/call",
+        json!({ "name": "list_keys", "arguments": {} }),
+    )
+    .await;
+    let text = keys["result"]["content"][0]["text"].as_str().unwrap();
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        v,
+        json!({ "projects": [{ "id": env.project, "name": "e2e", "access": "full", "expires_at": null, "secrets": [
+            { "name": "OPENAI_API_KEY", "kind": "text", "access": true, "expires_at": null },
+            { "name": "OTHER", "kind": "text", "access": true, "expires_at": null },
+        ] }] })
+    );
+    let none = mcp_call(
+        &mut lines,
+        &mut stdin,
+        31,
+        "tools/call",
+        json!({ "name": "list_keys", "arguments": { "project": "nope" } }),
+    )
+    .await;
+    assert_eq!(none["result"]["isError"], true, "{none}");
 
     let run = mcp_call(
         &mut lines,
@@ -904,9 +932,8 @@ async fn request_approved_then_run_works() {
     assert!(
         keys.stdout
             .contains(&format!("billing  ({billing})  no access"))
-            && keys.stdout.contains("* STRIPE_KEY")
-            && keys.stdout.contains("* STRIPE_OTHER")
-            && keys.stdout.contains("ask")
+            && keys.stdout.contains("• STRIPE_KEY")
+            && keys.stdout.contains("• STRIPE_OTHER")
             && !keys.stdout.contains(BILLING)
             && !keys.stdout.contains(BILLING_OTHER),
         "{}",
@@ -958,8 +985,28 @@ async fn request_approved_then_run_works() {
         )
         .await;
         assert_eq!(unknown.code, 1);
-        assert!(unknown.stderr.contains("not found"), "{}", unknown.stderr);
+        assert!(
+            unknown.stderr.contains("not found") && unknown.stderr.contains("`darkey keys`"),
+            "{}",
+            unknown.stderr
+        );
     }
+    let empty = darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            "billing",
+            "--secret",
+            " ",
+            "--reason",
+            "x",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(empty.code, 1);
+    assert!(empty.stderr.contains("`darkey keys`"), "{}", empty.stderr);
     let has = darkey(
         &env.config,
         &[
@@ -1278,5 +1325,135 @@ async fn whole_project_request_owner_picks_the_duration() {
             .contains("already has access to the whole project deploy"),
         "{}",
         has.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keys_lists_every_project_and_what_the_agent_may_use() {
+    let env = start().await;
+    login(&env).await;
+    let global = create_project(
+        &env,
+        "GLOBAL",
+        &[
+            ("DOKPLOY_API_KEY", "dokploy-value-0123456789"),
+            ("CLOUDFLARE_API_TOKEN", "cloudflare-value-0123456789"),
+        ],
+    )
+    .await;
+    owner_client(&env)
+        .call(
+            Method::PUT,
+            &format!("/v1/projects/{global}/secrets/APPLE_KEY"),
+            Some(&env.owner),
+            Some(json!({ "kind": "file", "filename": "AuthKey_HIDDEN.p8", "content_b64": "aGVsbG8=" })),
+        )
+        .await
+        .unwrap();
+
+    // e2e: in scope (full, permanent); GLOBAL: nothing yet.
+    let out = darkey(&env.config, &["keys"], None).await;
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        format!(
+            "GLOBAL  ({global})  no access\n\
+             \x20 • APPLE_KEY             file\n\
+             \x20 • CLOUDFLARE_API_TOKEN\n\
+             \x20 • DOKPLOY_API_KEY\n\
+             e2e  ({})  full access · permanent\n\
+             \x20 • OPENAI_API_KEY              ✓\n\
+             \x20 • OTHER                       ✓\n",
+            env.project
+        )
+    );
+    assert!(
+        out.stderr
+            .trim_end()
+            .ends_with("darkey request --project <PROJECT> --secret <NAME> --reason \"…\" --wait"),
+        "{}",
+        out.stderr
+    );
+    for leak in [
+        "dokploy-value",
+        "cloudflare-value",
+        "AuthKey_HIDDEN",
+        "aGVsbG8=",
+    ] {
+        assert!(!out.stdout.contains(leak) && !out.stderr.contains(leak));
+    }
+
+    // One key granted: partial, that key only, with its end.
+    let waiting = spawn_darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            "GLOBAL",
+            "--secret",
+            "DOKPLOY_API_KEY",
+            "--reason",
+            "Deploy the website the user asked for.",
+            "--wait",
+        ],
+    );
+    let id = pending_request(&env, &global).await;
+    owner_approve(&env, &id, Some(7200)).await;
+    assert_eq!(waiting.await.unwrap().code, 0);
+    let out = darkey(&env.config, &["keys", "--project", "global"], None).await;
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{}", out.stdout);
+    assert_eq!(lines[0], format!("GLOBAL  ({global})  some keys"));
+    assert_eq!(lines[1], "  • APPLE_KEY             file");
+    assert_eq!(lines[2], "  • CLOUDFLARE_API_TOKEN");
+    let words = |l: &str| l.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(words(lines[3])[..4], ["•", "DOKPLOY_API_KEY", "✓", "until"]);
+    assert!(
+        lines[3].ends_with("(in 2h)") || lines[3].contains("(in 1h59m"),
+        "{}",
+        lines[3]
+    );
+
+    // The whole project: full, every key, until the owner's end.
+    let waiting = spawn_darkey(
+        &env.config,
+        &[
+            "request",
+            "--project",
+            &global,
+            "--reason",
+            "Deploy: the compose file reads every key of GLOBAL.",
+            "--wait",
+        ],
+    );
+    let id = pending_request(&env, &global).await;
+    owner_approve(&env, &id, Some(28_800)).await;
+    assert_eq!(waiting.await.unwrap().code, 0);
+    let out = darkey(&env.config, &["keys", "--project", &global], None).await;
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with(&format!("GLOBAL  ({global})  full access · until ")),
+        "{}",
+        out.stdout
+    );
+    assert_eq!(words(lines[1]), ["•", "APPLE_KEY", "file", "✓"]);
+    assert_eq!(words(lines[2]), ["•", "CLOUDFLARE_API_TOKEN", "✓"]);
+    // Its own grant ends before the project's: the project's end applies, shown once above.
+    assert_eq!(
+        words(lines[3]),
+        ["•", "DOKPLOY_API_KEY", "✓"],
+        "{}",
+        out.stdout
+    );
+
+    let unknown = darkey(&env.config, &["keys", "--project", "nope"], None).await;
+    assert_eq!(unknown.code, 1);
+    assert!(
+        unknown
+            .stderr
+            .contains("no project nope; projects: GLOBAL, e2e"),
+        "{}",
+        unknown.stderr
     );
 }

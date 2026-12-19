@@ -71,7 +71,8 @@ pub struct MeProject {
     pub expires_at: Option<i64>,
 }
 
-/// `GET /v1/agent/catalog`: every project and the names of its secrets, never a value.
+/// `GET /v1/agent/catalog`: every project and the names of its secrets, with what the agent may
+/// use now. Never a value.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Catalog {
     pub projects: Vec<CatalogProject>,
@@ -81,9 +82,10 @@ pub struct Catalog {
 pub struct CatalogProject {
     pub id: String,
     pub name: String,
-    /// `project` (every secret), `keys` (some secrets, one by one) or `none`.
+    /// `full` (the whole project), `partial` (some keys granted one by one) or `none`.
+    #[serde(deserialize_with = "catalog_access")]
     pub access: String,
-    /// When the whole-project access ends; `None` when permanent or absent.
+    /// When whole-project access ends; `None` when permanent or not `full`.
     pub expires_at: Option<i64>,
     pub secrets: Vec<CatalogSecret>,
 }
@@ -91,10 +93,23 @@ pub struct CatalogProject {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CatalogSecret {
     pub name: String,
+    /// `text` or `file`.
     pub kind: String,
+    /// Whether the agent may use it now.
     pub access: bool,
-    /// When a single-secret grant ends.
+    /// When that access ends; `None` when permanent or without access.
     pub expires_at: Option<i64>,
+}
+
+/// darkey-api 3190142 said `project` and `keys` for what the contract calls `full` and
+/// `partial`; an app that embeds it may still serve them.
+fn catalog_access<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(match s.as_str() {
+        "project" => "full".to_owned(),
+        "keys" => "partial".to_owned(),
+        _ => s,
+    })
 }
 
 /// An access request just created: `status` is `pending`, `expires_at` is when the owner's
@@ -266,21 +281,28 @@ impl DarkeyClient {
         })
     }
 
+    pub async fn catalog(&self, token: &str) -> Result<Catalog> {
+        let v = self
+            .call(Method::GET, "/v1/agent/catalog", Some(token), None)
+            .await
+            .map_err(|e| match e.downcast_ref::<ApiError>() {
+                Some(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => anyhow!(
+                    "this Darkey server has no key catalog yet (/v1/agent/catalog): update the Darkey app or darkey-api"
+                ),
+                _ => agent_error(e),
+            })?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/catalog")
+    }
+
     pub async fn me(&self, token: &str) -> Result<Me> {
         let v = self
             .call(Method::GET, "/v1/agent/me", Some(token), None)
             .await
             .map_err(agent_error)?;
         serde_json::from_value(v).context("unexpected response from /v1/agent/me")
-    }
-
-    pub async fn catalog(&self, token: &str) -> Result<Catalog> {
-        let v = self
-            .call(Method::GET, "/v1/agent/catalog", Some(token), None)
-            .await
-            .map_err(agent_error)?;
-        serde_json::from_value(v)
-            .context("unexpected response from /v1/agent/catalog (server too old?)")
     }
 
     /// Asks the owner for access to one `secret` of `project` (id or name), for `ttl_secs` once
@@ -316,12 +338,19 @@ impl DarkeyClient {
                     ..
                 }) => match secret {
                     Some(secret) => anyhow!(
-                        "project {project} or its secret {secret} not found (check the exact names with the user)"
+                        "project {project} or its secret {secret} not found: list the exact project and key names with `darkey keys`"
                     ),
                     None => anyhow!(
-                        "project {project} not found (check the exact name with the user)"
+                        "project {project} not found: list the exact project names with `darkey keys`"
                     ),
                 },
+                Some(ApiError {
+                    status: StatusCode::BAD_REQUEST,
+                    message,
+                    ..
+                }) if message.starts_with("secret") => anyhow!(
+                    "{message}: list the exact key names with `darkey keys`"
+                ),
                 Some(ApiError {
                     status: StatusCode::CONFLICT,
                     message,
@@ -496,5 +525,21 @@ mod tests {
         assert!(is_loopback("[::1]"));
         assert!(!is_loopback("example.com"));
         assert!(!is_loopback("10.0.0.1"));
+    }
+
+    #[test]
+    fn catalog_access_reads_the_older_names() {
+        for (wire, want) in [
+            ("project", "full"),
+            ("keys", "partial"),
+            ("full", "full"),
+            ("none", "none"),
+        ] {
+            let p: CatalogProject = serde_json::from_value(json!({
+                "id": "x", "name": "x", "access": wire, "expires_at": null, "secrets": []
+            }))
+            .unwrap();
+            assert_eq!(p.access, want);
+        }
     }
 }

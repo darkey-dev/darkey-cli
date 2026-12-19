@@ -61,10 +61,16 @@ pub struct RunArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ListKeysArgs {
+    /// Only this project (id or name). Default: every project.
+    project: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct RequestAccessArgs {
-    /// Project id or name the secret belongs to.
+    /// Project id or name the secret belongs to, exactly as list_keys shows it.
     project: String,
-    /// Exact name of the one secret you need, e.g. STRIPE_KEY. An approval opens this secret
+    /// Exact name of the one secret you need, as list_keys shows it, e.g. STRIPE_KEY. An approval opens this secret
     /// only, never the rest of the project: make one request per secret. Strongly preferred.
     /// Omit it only when the task truly needs many of the project's keys: the request is then
     /// for the whole project, every secret in it.
@@ -139,7 +145,7 @@ impl DarkeyMcp {
             .map_err(|e| {
                 if let Some(na) = e.downcast_ref::<NoAccess>() {
                     let which = if na.secrets.is_empty() {
-                        "the exact secret you need (one request per secret)".to_owned()
+                        "the exact secret you need, named as list_keys shows it (one request per secret)".to_owned()
                     } else {
                         format!(
                             "secret {} (one request per secret)",
@@ -254,7 +260,38 @@ impl DarkeyMcp {
     }
 
     #[tool(
-        description = "Ask the Darkey owner for access to ONE secret (key) of a project this agent cannot read (never granted, or a temporary grant expired). A yes opens that secret only, never the rest of the project: name the exact secret, and make one request per secret you truly need. Prefer this. Omit secret to ask for the WHOLE project (every secret in it) only when the task truly needs many of its keys (e.g. deploying an app that reads its whole configuration); say why in the reason. The owner sees a blocking Yes/No popup with your reason and chooses how long access lasts (1 hour to 90 days); ttl_secs is only your suggestion. Use it only when the task the user gave you truly needs that access, after a call failed for lack of access. The reason must be honest and specific: what you will do with it, for which task; no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per secret (or whole project), at most 3 in total."
+        description = "List every project of the Darkey vault and the names of its keys (secrets), never values: projects[].{id, name, access: \"full\" (whole project usable), \"partial\" (some keys granted) or \"none\", expires_at, secrets[].{name, kind: \"text\" or \"file\", access: true if you may use it now, expires_at}}. Call it before request_access to find the exact project and key names yourself: never ask the user for them. Optional project (id or name) narrows the list."
+    )]
+    async fn list_keys(
+        &self,
+        Parameters(args): Parameters<ListKeysArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let mut catalog = match self.ctx.client.catalog(&self.ctx.token).await {
+            Ok(c) => c,
+            Err(e) => return Ok(failure(e.to_string())),
+        };
+        if let Some(wanted) = &args.project {
+            let exact = |p: &crate::client::CatalogProject| p.id == *wanted || p.name == *wanted;
+            if catalog.projects.iter().any(exact) {
+                catalog.projects.retain(exact);
+            } else {
+                catalog
+                    .projects
+                    .retain(|p| p.name.eq_ignore_ascii_case(wanted));
+            }
+            if catalog.projects.is_empty() {
+                return Ok(failure(format!(
+                    "no project {wanted}; call list_keys without project to see them all"
+                )));
+            }
+        }
+        Ok(text(
+            serde_json::to_string_pretty(&catalog).unwrap_or_default(),
+        ))
+    }
+
+    #[tool(
+        description = "Ask the Darkey owner for access to ONE secret (key) of a project this agent cannot read (never granted, or a temporary grant expired). A yes opens that secret only, never the rest of the project: name the exact secret, as list_keys shows it (call list_keys first; never ask the user for names), and make one request per secret you truly need. Prefer this. Omit secret to ask for the WHOLE project (every secret in it) only when the task truly needs many of its keys (e.g. deploying an app that reads its whole configuration); say why in the reason. The owner sees a blocking Yes/No popup with your reason and chooses how long access lasts (1 hour to 90 days); ttl_secs is only your suggestion. Use it only when the task the user gave you truly needs that access, after a call failed for lack of access. The reason must be honest and specific: what you will do with it, for which task; no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per secret (or whole project), at most 3 in total."
     )]
     async fn request_access(
         &self,
@@ -287,7 +324,7 @@ impl DarkeyMcp {
                 });
                 Ok(text(serde_json::to_string_pretty(&out).unwrap_or_default()))
             }
-            Err(e) => Ok(failure(e.to_string())),
+            Err(e) => Ok(failure(e.to_string().replace("`darkey keys`", "list_keys"))),
         }
     }
 
@@ -414,7 +451,9 @@ impl ServerHandler for DarkeyMcp {
                 "Darkey lets you use secrets (API keys, key files) without seeing them. Prefer \
                  http_request_with_secret for HTTP APIs; use run_with_secrets for commands that \
                  read keys from the environment or need a key file (file secrets are paths). \
-                 Values are never returned: they appear as [darkey:NAME]. Without access to a \
+                 Values are never returned: they appear as [darkey:NAME]. To see every project \
+                 and the exact names of its keys (never values), call list_keys: use it to find \
+                 what to ask for yourself, never ask the user for names. Without access to a \
                  secret, request_access asks the owner for that one secret (or, only when the \
                  task truly needs many keys, the whole project), with an honest, specific \
                  reason; the owner chooses how long access lasts; a denial is final.",

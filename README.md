@@ -5,6 +5,7 @@ La CLI `darkey`, en Rust. Elle permet à un agent IA d'**utiliser** des secrets 
 - `darkey run` injecte les secrets dans l'environnement d'un processus enfant et masque sa sortie ; les secrets fichiers (`.p8`, `.p12`, `.pem`…) lui sont passés sous forme de chemin ;
 - `darkey proxy` est un proxy HTTP local qui ajoute la clé aux requêtes vers des hôtes autorisés (mode recommandé) ;
 - `darkey mcp` expose ces mécanismes comme outils MCP (Claude, Cursor…) ;
+- `darkey keys` liste tous les projets et les noms de leurs clés (jamais de valeur), pour que l'agent trouve lui-même quoi demander ;
 - `darkey request` demande au propriétaire l'accès à **une clé** (un secret) d'un projet, ou si la tâche le justifie au projet entier ; il répond Oui/Non dans une fenêtre de l'app desktop et choisit la durée, et un « oui » n'ouvre que ce qui est demandé.
 
 Conception : voir `docs/DESIGN.md` dans `darkey-core` (sections 5 et 6). Licence : MIT.
@@ -140,6 +141,7 @@ ou, dans un fichier de configuration MCP :
 | `list_secrets` | `project?` | Secrets du projet (`name`, `kind` = `text` ou `file`, `filename` pour un fichier) et routes du proxy. **Jamais de valeurs.** |
 | `run_with_secrets` | `command`, `project?`, `only?`, `cwd?`, `timeout_secs?` | Lance une commande shell avec les secrets dans son environnement (fichiers = chemins, comme `darkey run`) ; renvoie le code de sortie et la sortie masquée (limite de temps, sortie plafonnée à 256 Kio). |
 | `http_request_with_secret` | `path`, `method?`, `headers?`, `body?`, `project?` | Requête HTTP via la logique du proxy (`path` = préfixe de route + chemin, ex. `/openai/v1/models`) ; réponse masquée. |
+| `list_keys` | `project?` (id ou nom) | Tous les projets du coffre et les **noms** de leurs clés : `projects[].{id, name, access` (`full`, `partial` ou `none`)`, expires_at, secrets[].{name, kind, access, expires_at}}`. **Jamais de valeurs**, ni de nom de fichier. La description demande à l'agent de l'appeler avant `request_access` pour trouver lui-même les noms exacts, sans les demander à l'utilisateur. |
 | `request_access` | `project`, `secret?`, `reason`, `ttl_secs?` (3600, 60 à 7 776 000 = 90 j) | Demande au propriétaire l'accès à une clé, ou sans `secret` au projet entier ; renvoie `id`, `status` (`pending`) et `expires_at`. Un « oui » n'ouvre que ce qui est demandé. `ttl_secs` n'est qu'une proposition : le propriétaire choisit la durée. La description demande de préférer une seule clé. |
 | `access_status` | `id` | `project_id`, `secret` (`null` pour le projet entier), et `pending`, `approved` (avec `granted_until`, la fin réelle de l'accès), `denied` ou `expired`. |
 | `whoami` | — | Nom de l'agent, projets utilisables en entier (`projects`, `expires_at` d'un accès temporaire) et clés accordées une à une (`secrets`). |
@@ -152,17 +154,28 @@ Un token d'agent n'accède qu'aux projets que le propriétaire lui a attribués.
 
 Quand la tâche a vraiment besoin de beaucoup des clés d'un projet (déployer une app qui lit toute sa configuration, par exemple), l'agent peut demander le **projet entier** en omettant `--secret`. La popup avertit alors le propriétaire que toutes les clés du projet s'ouvrent. L'accès reste limité dans le temps.
 
-Pour trouver le nom exact de la clé à demander, `darkey keys` liste tous les projets et les noms de leurs clés (jamais les valeurs), avec celles déjà accessibles :
+Pour trouver le nom exact du projet et de la clé, l'agent liste lui-même le catalogue avec `darkey keys` : tous les projets du coffre et les noms de leurs clés, jamais de valeur. Le propriétaire n'a pas à lui dicter les noms.
 
 ```bash
 darkey keys
-# GLOBAL  (8c1e…)  no access
-#   * CLOUDFLARE_API_TOKEN  ask
-#   * DOKPLOY_API_KEY       ask
-#
-# ios  (6d0c…)  whole project, permanent
-#   * ASC_API_KEY (file)  ok
+# GLOBAL  (0193…)  no access
+#   • APPLE_KEY             file
+#   • CLOUDFLARE_API_TOKEN
+#   • DOKPLOY_API_KEY
+# billing  (91aa…)  some keys
+#   • STRIPE_SECRET_KEY           ✓ until 1766150000 (in 42m)
+#   • STRIPE_WEBHOOK_SECRET
+# ios  (6d0c…)  full access · permanent
+#   • ASC_API_KEY           file  ✓
+# (stderr) Ask for a key with: darkey request --project <PROJECT> --secret <NAME> --reason "…" --wait
+```
 
+- Par projet : son nom, son identifiant et ce que l'agent peut déjà en utiliser : `no access`, `some keys` (des clés accordées une à une) ou `full access` (projet entier, `permanent` ou `until …`).
+- Par clé : `file` pour un secret fichier, `✓` si l'agent peut déjà l'utiliser (avec la fin de l'accès quand elle diffère de celle du projet).
+- `--project <nom|id>` n'affiche qu'un projet (nom exact, sinon sans tenir compte de la casse).
+- Si `darkey request` ne trouve pas le projet ou la clé (404), ou si `--secret` est vide, le message renvoie vers `darkey keys`.
+
+```bash
 darkey me
 # agent:    ci (3b1f…)
 # projects:
