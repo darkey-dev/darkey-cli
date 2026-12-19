@@ -87,7 +87,7 @@ async fn start() -> Env {
             Method::POST,
             "/v1/agents",
             Some(&owner),
-            Some(json!({ "name": "ci", "projects": [project] })),
+            Some(json!({ "name": "ci", "projects": [project], "permissions": ["keys.list"] })),
         )
         .await
         .unwrap();

@@ -198,6 +198,10 @@ enum AgentsCmd {
         /// Lifetime in seconds
         #[arg(long)]
         ttl_secs: Option<i64>,
+        /// Optional ability (repeatable). keys.list: list every project and its key names
+        /// with `darkey keys`, never a value
+        #[arg(long = "permission", value_name = "PERMISSION")]
+        permissions: Vec<String>,
     },
     Revoke {
         id: String,
@@ -643,13 +647,14 @@ async fn owner_resources(s: &Settings, cmd: Command) -> Result<()> {
             name,
             projects,
             ttl_secs,
+            permissions,
         }) => {
             let v = client
                 .call(
                     Method::POST,
                     "/v1/agents",
                     t,
-                    Some(json!({ "name": name, "projects": projects, "ttl_secs": ttl_secs })),
+                    Some(json!({ "name": name, "projects": projects, "ttl_secs": ttl_secs, "permissions": permissions })),
                 )
                 .await?;
             eprintln!(

@@ -292,6 +292,12 @@ impl DarkeyClient {
                 }) => anyhow!(
                     "this Darkey server has no key catalog yet (/v1/agent/catalog): update the Darkey app or darkey-api"
                 ),
+                Some(ApiError {
+                    status: StatusCode::FORBIDDEN,
+                    ..
+                }) => anyhow!(
+                    "this agent may not list keys: the owner can create an agent with the « Lister les clés » permission (keys.list), or tell you the key name"
+                ),
                 _ => agent_error(e),
             })?;
         serde_json::from_value(v).context("unexpected response from /v1/agent/catalog")
