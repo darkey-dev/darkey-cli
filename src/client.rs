@@ -42,12 +42,25 @@ struct ResolvedFile {
     content_b64: Zeroizing<String>,
 }
 
-/// `GET /v1/agent/me`: the agent and the projects it may use now.
+/// `GET /v1/agent/me`: the agent, the projects it may use now, and the single secrets granted
+/// to it by approved access requests.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Me {
     pub id: String,
     pub name: String,
     pub projects: Vec<MeProject>,
+    /// Absent from servers that predate per-secret grants.
+    #[serde(default)]
+    pub secrets: Vec<MeSecret>,
+}
+
+/// One secret of a project outside the agent's scope, granted until `expires_at`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MeSecret {
+    pub project_id: String,
+    pub project_name: String,
+    pub name: String,
+    pub expires_at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,24 +86,39 @@ pub struct AccessStatus {
     /// `pending`, `approved`, `denied` or `expired`.
     pub status: String,
     pub project_id: String,
-    /// When an approved grant ends; `None` while not approved, or for permanent access.
+    /// The secret asked for; `None` only for requests made before per-secret grants.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// When the granted access to the secret ends; `None` while not approved.
     pub granted_until: Option<i64>,
 }
 
-/// The agent token may not use this project: never assigned, or a temporary grant ended.
-/// Callers add how to ask for access (`darkey request`, or the MCP tool).
+/// The agent token may not read what was asked: the project is not in its scope and no secret
+/// of it is granted, or (with `secrets`) those secrets are not granted or do not exist.
+/// Callers add how to ask for access (`darkey request --secret`, or the MCP tool).
 #[derive(Debug)]
 pub struct NoAccess {
     pub project: String,
+    /// The secrets asked for that were not returned; empty when nothing was named.
+    pub secrets: Vec<String>,
 }
 
 impl std::fmt::Display for NoAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "this agent token has no access to project {} (never granted, or the grant expired)",
-            self.project
-        )
+        if self.secrets.is_empty() {
+            write!(
+                f,
+                "this agent token has no access to project {} (never granted, or the grant expired)",
+                self.project
+            )
+        } else {
+            write!(
+                f,
+                "this agent token cannot read {} in project {} (not in the project, or never granted, or the grant expired)",
+                self.secrets.join(", "),
+                self.project
+            )
+        }
     }
 }
 
@@ -166,6 +194,7 @@ impl DarkeyClient {
                     ..
                 }) => NoAccess {
                     project: project.to_owned(),
+                    secrets: names.to_vec(),
                 }
                 .into(),
                 Some(ApiError {
@@ -177,11 +206,18 @@ impl DarkeyClient {
         let body = Zeroizing::new(res.bytes().await?.to_vec());
         let parsed: ResolveResponse =
             serde_json::from_slice(&body).context("unexpected response from /v1/agent/resolve")?;
-        if let Some(missing) = names
+        // With only some secrets of the project granted, the others are left out, not refused.
+        let missing: Vec<String> = names
             .iter()
-            .find(|n| !parsed.secrets.contains_key(*n) && !parsed.files.contains_key(*n))
-        {
-            bail!("secret {missing} not found in project {project}");
+            .filter(|n| !parsed.secrets.contains_key(*n) && !parsed.files.contains_key(*n))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            return Err(NoAccess {
+                project: project.to_owned(),
+                secrets: missing,
+            }
+            .into());
         }
         let mut files = BTreeMap::new();
         for (name, f) in parsed.files {
@@ -211,15 +247,18 @@ impl DarkeyClient {
         serde_json::from_value(v).context("unexpected response from /v1/agent/me")
     }
 
-    /// Asks the owner for access to `project` (id or name) for `ttl_secs` once approved.
+    /// Asks the owner for access to one `secret` of `project` (id or name), for `ttl_secs` once
+    /// approved. An approval opens that secret only, never the rest of the project.
     pub async fn request_access(
         &self,
         token: &str,
         project: &str,
+        secret: &str,
         reason: &str,
         ttl_secs: u64,
     ) -> Result<CreatedRequest> {
-        let body = json!({ "project": project, "reason": reason, "ttl_secs": ttl_secs });
+        let body =
+            json!({ "project": project, "secret": secret, "reason": reason, "ttl_secs": ttl_secs });
         let v = self
             .call(
                 Method::POST,
@@ -232,19 +271,21 @@ impl DarkeyClient {
                 Some(ApiError {
                     status: StatusCode::NOT_FOUND,
                     ..
-                }) => anyhow!("project {project} not found (check its id or name with the user)"),
+                }) => anyhow!(
+                    "project {project} or its secret {secret} not found (check the exact names with the user)"
+                ),
                 Some(ApiError {
                     status: StatusCode::CONFLICT,
                     message,
                     ..
                 }) if message.contains("pending") => anyhow!(
-                    "a request for project {project} is already pending: wait for the owner's answer"
+                    "a request for {secret} in project {project} is already pending: wait for the owner's answer"
                 ),
                 Some(ApiError {
                     status: StatusCode::CONFLICT,
                     ..
                 }) => anyhow!(
-                    "this agent already has access to project {project} (see `darkey me`); no request needed"
+                    "this agent already has access to {secret} in project {project} (see `darkey me`); no request needed"
                 ),
                 Some(ApiError {
                     status: StatusCode::TOO_MANY_REQUESTS,

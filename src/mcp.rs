@@ -62,14 +62,17 @@ pub struct RunArgs {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct RequestAccessArgs {
-    /// Project id or name to ask for.
+    /// Project id or name the secret belongs to.
     project: String,
+    /// Exact name of the one secret you need, e.g. STRIPE_KEY. An approval opens this secret
+    /// only, never the rest of the project: make one request per secret.
+    secret: String,
     /// Shown to the owner in a popup and kept in the audit log. Say honestly and specifically
-    /// what you will do, for which task the user gave you, with which secret(s). One or two
+    /// what you will do with this secret, for which task the user gave you. One or two
     /// sentences, plain text. Never include a secret value.
     reason: String,
-    /// How long access lasts if approved, in seconds (default 3600, min 60, max 86400). Ask
-    /// for the shortest duration that covers the task.
+    /// How long access to the secret lasts if approved, in seconds (default 3600, min 60, max
+    /// 86400). Ask for the shortest duration that covers the task.
     ttl_secs: Option<u64>,
 }
 
@@ -131,10 +134,18 @@ impl DarkeyMcp {
             .resolve(&self.ctx.token, project, only)
             .await
             .map_err(|e| {
-                if e.is::<NoAccess>() {
+                if let Some(na) = e.downcast_ref::<NoAccess>() {
+                    let which = if na.secrets.is_empty() {
+                        "the exact secret you need (one request per secret)".to_owned()
+                    } else {
+                        format!(
+                            "secret {} (one request per secret)",
+                            na.secrets.join(", then ")
+                        )
+                    };
                     failure(format!(
-                        "{e}. If the task the user gave you really needs this project, call \
-                         request_access with an honest, specific reason; otherwise stop and tell \
+                        "{na}. If the task the user gave you really needs it, call request_access \
+                         for {which}, with an honest, specific reason; otherwise stop and tell \
                          the user."
                     ))
                 } else {
@@ -240,7 +251,7 @@ impl DarkeyMcp {
     }
 
     #[tool(
-        description = "Ask the Darkey owner for access to a project this agent cannot use (never granted, or a temporary grant expired). The owner sees a blocking Yes/No popup with your reason. Use it only when the task the user gave you truly needs that project, after a call failed for lack of access. The reason must be honest and specific: what you will do, for which task, with which secret(s); no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per project, at most 3 in total."
+        description = "Ask the Darkey owner for access to ONE secret (key) of a project this agent cannot read (never granted, or a temporary grant expired). A yes opens that secret only, for ttl_secs, never the rest of the project: name the exact secret, and make one request per secret you truly need. The owner sees a blocking Yes/No popup with your reason. Use it only when the task the user gave you truly needs that secret, after a call failed for lack of access. The reason must be honest and specific: what you will do with this secret, for which task; no pressure, no claimed approvals. Returns the request id and status \"pending\"; then call access_status every few seconds. A denial is final: do not ask again or work around it, tell the user. Only one pending request per secret, at most 3 in total."
     )]
     async fn request_access(
         &self,
@@ -253,7 +264,13 @@ impl DarkeyMcp {
         match self
             .ctx
             .client
-            .request_access(&self.ctx.token, &args.project, &args.reason, ttl)
+            .request_access(
+                &self.ctx.token,
+                &args.project,
+                &args.secret,
+                &args.reason,
+                ttl,
+            )
             .await
         {
             Ok(r) => {
@@ -270,7 +287,7 @@ impl DarkeyMcp {
     }
 
     #[tool(
-        description = "Status of an access request made with request_access: pending, approved (with granted_until, null for permanent), denied or expired. Poll every few seconds, not in a tight loop. On approved, retry the call that failed. On denied, the decision is final for this task: stop that part, tell the user, never work around it. On expired, the owner did not answer: tell the user."
+        description = "Status of an access request made with request_access: project_id, secret, and status pending, approved (with granted_until, when access to that secret ends), denied or expired. Poll every few seconds, not in a tight loop. On approved, retry the call that failed with project = project_id and only = [secret]: the other secrets of the project stay closed. On denied, the decision is final for this task: stop that part, tell the user, never work around it. On expired, the owner did not answer: tell the user."
     )]
     async fn access_status(
         &self,
@@ -288,7 +305,7 @@ impl DarkeyMcp {
     }
 
     #[tool(
-        description = "This agent's name and the projects it may use now (id, name, expires_at: unix time a temporary grant ends, null when permanent). Never returns secrets."
+        description = "This agent's name, the projects it may use whole now (projects: id, name, expires_at: unix time a temporary grant ends, null when permanent) and the single secrets granted to it in other projects (secrets: project_id, project_name, name, expires_at). Never returns values."
     )]
     async fn whoami(&self) -> Result<CallToolResult, ErrorData> {
         match self.ctx.client.me(&self.ctx.token).await {
@@ -393,8 +410,8 @@ impl ServerHandler for DarkeyMcp {
                  http_request_with_secret for HTTP APIs; use run_with_secrets for commands that \
                  read keys from the environment or need a key file (file secrets are paths). \
                  Values are never returned: they appear as [darkey:NAME]. Without access to a \
-                 project, request_access asks the owner, with an honest, specific reason; a \
-                 denial is final.",
+                 secret, request_access asks the owner for that one secret, with an honest, \
+                 specific reason; a denial is final.",
             )
     }
 }

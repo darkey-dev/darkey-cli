@@ -554,7 +554,7 @@ async fn mcp_tools_never_return_values() {
         8,
         "tools/call",
         json!({ "name": "request_access", "arguments": {
-            "project": "mcp-other", "reason": "Run the e2e suite the user asked for.", "ttl_secs": 600
+            "project": "mcp-other", "secret": "K", "reason": "Run the e2e suite the user asked for.", "ttl_secs": 600
         } }),
     )
     .await;
@@ -574,6 +574,7 @@ async fn mcp_tools_never_return_values() {
     let text = st["result"]["content"][0]["text"].as_str().unwrap();
     let v: Value = serde_json::from_str(text).unwrap();
     assert_eq!(v["status"], "denied", "{v}");
+    assert_eq!(v["secret"], "K", "{v}");
     assert_eq!(v["granted_until"], Value::Null);
 }
 
@@ -791,7 +792,13 @@ async fn request_approved_then_run_works() {
     let env = start().await;
     login(&env).await;
     const BILLING: &str = "billing-secret-value-0987654321";
-    let billing = create_project(&env, "billing", &[("STRIPE_KEY", BILLING)]).await;
+    const BILLING_OTHER: &str = "billing-other-value-1234567890";
+    let billing = create_project(
+        &env,
+        "billing",
+        &[("STRIPE_KEY", BILLING), ("STRIPE_OTHER", BILLING_OTHER)],
+    )
+    .await;
 
     let refused = darkey(
         &env.config,
@@ -802,10 +809,32 @@ async fn request_approved_then_run_works() {
     assert_eq!(refused.code, 1);
     assert!(
         refused.stderr.contains("no access to project")
-            && refused
-                .stderr
-                .contains(&format!("darkey request --project {billing}"))
+            && refused.stderr.contains(&format!(
+                "darkey request --project {billing} --secret <NAME>"
+            ))
             && refused.stderr.contains("--wait"),
+        "{}",
+        refused.stderr
+    );
+    let refused = darkey(
+        &env.config,
+        &[
+            "run",
+            "--project",
+            &billing,
+            "--only",
+            "STRIPE_KEY",
+            "--",
+            "true",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains(&format!(
+            "darkey request --project {billing} --secret STRIPE_KEY "
+        )),
         "{}",
         refused.stderr
     );
@@ -815,6 +844,7 @@ async fn request_approved_then_run_works() {
     assert!(me.stdout.contains("agent:    ci"), "{}", me.stdout);
     assert!(me.stdout.contains(&env.project), "{}", me.stdout);
     assert!(me.stdout.contains("permanent"), "{}", me.stdout);
+    assert!(me.stdout.contains("secrets:  none"), "{}", me.stdout);
     assert!(!me.stdout.contains(&billing), "{}", me.stdout);
 
     let bad_ttl = darkey(
@@ -823,6 +853,8 @@ async fn request_approved_then_run_works() {
             "request",
             "--project",
             "billing",
+            "--secret",
+            "STRIPE_KEY",
             "--reason",
             "x",
             "--ttl",
@@ -832,17 +864,47 @@ async fn request_approved_then_run_works() {
     )
     .await;
     assert_eq!(bad_ttl.code, 2, "{}", bad_ttl.stderr);
-    let unknown = darkey(
+    let no_secret = darkey(
         &env.config,
-        &["request", "--project", "nope", "--reason", "x"],
+        &["request", "--project", "billing", "--reason", "x"],
         None,
     )
     .await;
-    assert_eq!(unknown.code, 1);
-    assert!(unknown.stderr.contains("not found"), "{}", unknown.stderr);
+    assert_eq!(no_secret.code, 2, "{}", no_secret.stderr);
+    assert!(
+        no_secret.stderr.contains("--secret"),
+        "{}",
+        no_secret.stderr
+    );
+    for (project, secret) in [("nope", "STRIPE_KEY"), ("billing", "NOPE")] {
+        let unknown = darkey(
+            &env.config,
+            &[
+                "request",
+                "--project",
+                project,
+                "--secret",
+                secret,
+                "--reason",
+                "x",
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(unknown.code, 1);
+        assert!(unknown.stderr.contains("not found"), "{}", unknown.stderr);
+    }
     let has = darkey(
         &env.config,
-        &["request", "--project", "e2e", "--reason", "x"],
+        &[
+            "request",
+            "--project",
+            "e2e",
+            "--secret",
+            "OTHER",
+            "--reason",
+            "x",
+        ],
         None,
     )
     .await;
@@ -855,8 +917,10 @@ async fn request_approved_then_run_works() {
             "request",
             "--project",
             "billing",
+            "--secret",
+            "STRIPE_KEY",
             "--reason",
-            "Sync Stripe prices as the user asked (needs STRIPE_KEY).",
+            "Sync Stripe prices as the user asked.",
             "--ttl",
             "30m",
             "--wait",
@@ -865,7 +929,15 @@ async fn request_approved_then_run_works() {
     let id = pending_request(&env, &billing).await;
     let again = darkey(
         &env.config,
-        &["request", "--project", "billing", "--reason", "again"],
+        &[
+            "request",
+            "--project",
+            "billing",
+            "--secret",
+            "STRIPE_KEY",
+            "--reason",
+            "again",
+        ],
         None,
     )
     .await;
@@ -877,6 +949,12 @@ async fn request_approved_then_run_works() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert!(out.stdout.starts_with("approved\tuntil "), "{}", out.stdout);
     assert!(out.stderr.contains(&id), "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains(&format!("darkey run --project {billing} --only STRIPE_KEY")),
+        "{}",
+        out.stderr
+    );
 
     let st = darkey(&env.config, &["request", "--id", &id], None).await;
     assert_eq!(st.code, 0, "{}", st.stderr);
@@ -886,12 +964,31 @@ async fn request_approved_then_run_works() {
         st.stdout
     );
 
+    // Only the granted secret: STRIPE_OTHER is not injected.
     let run = darkey(
         &env.config,
         &[
             "run",
             "--project",
             &billing,
+            "--",
+            "sh",
+            "-c",
+            "echo $STRIPE_KEY [${STRIPE_OTHER:-absent}]",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert_eq!(run.stdout, "[darkey:STRIPE_KEY] [absent]\n");
+    let run = darkey(
+        &env.config,
+        &[
+            "run",
+            "--project",
+            &billing,
+            "--only",
+            "STRIPE_KEY",
             "--",
             "sh",
             "-c",
@@ -902,9 +999,32 @@ async fn request_approved_then_run_works() {
     .await;
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(run.stdout, "[darkey:STRIPE_KEY]\n");
+    let other = darkey(
+        &env.config,
+        &[
+            "run",
+            "--project",
+            &billing,
+            "--only",
+            "STRIPE_OTHER",
+            "--",
+            "true",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(other.code, 1);
+    assert!(
+        other.stderr.contains("cannot read STRIPE_OTHER")
+            && other.stderr.contains("--secret STRIPE_OTHER "),
+        "{}",
+        other.stderr
+    );
+    assert!(!other.stderr.contains(BILLING_OTHER) && !run.stdout.contains(BILLING));
 
     let me = darkey(&env.config, &["me"], None).await;
-    assert!(me.stdout.contains(&billing), "{}", me.stdout);
+    assert!(me.stdout.contains("billing/STRIPE_KEY"), "{}", me.stdout);
+    assert!(!me.stdout.contains("STRIPE_OTHER"), "{}", me.stdout);
     assert!(
         me.stdout.contains("(in 29m") || me.stdout.contains("(in 30m"),
         "{}",
@@ -916,13 +1036,15 @@ async fn request_approved_then_run_works() {
 async fn request_denied_exits_3_and_limits_apply() {
     let env = start().await;
     login(&env).await;
-    let p1 = create_project(&env, "p1", &[]).await;
+    let p1 = create_project(&env, "p1", &[("K", "p1-value-1234567890")]).await;
     let waiting = spawn_darkey(
         &env.config,
         &[
             "request",
             "--project",
             &p1,
+            "--secret",
+            "K",
             "--reason",
             "Run the tests.",
             "--wait",
@@ -939,10 +1061,18 @@ async fn request_denied_exits_3_and_limits_apply() {
 
     // Without --wait: id and status. At most 3 pending requests per agent.
     for name in ["p2", "p3", "p4"] {
-        create_project(&env, name, &[]).await;
+        create_project(&env, name, &[("K", "value-1234567890")]).await;
         let out = darkey(
             &env.config,
-            &["request", "--project", name, "--reason", "Run the tests."],
+            &[
+                "request",
+                "--project",
+                name,
+                "--secret",
+                "K",
+                "--reason",
+                "Run the tests.",
+            ],
             None,
         )
         .await;
@@ -953,10 +1083,18 @@ async fn request_denied_exits_3_and_limits_apply() {
             out.stdout
         );
     }
-    create_project(&env, "p5", &[]).await;
+    create_project(&env, "p5", &[("K", "value-1234567890")]).await;
     let out = darkey(
         &env.config,
-        &["request", "--project", "p5", "--reason", "Run the tests."],
+        &[
+            "request",
+            "--project",
+            "p5",
+            "--secret",
+            "K",
+            "--reason",
+            "Run the tests.",
+        ],
         None,
     )
     .await;

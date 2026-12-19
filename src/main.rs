@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
-use darkey_cli::client::{ApiError, DarkeyClient, NoAccess};
+use darkey_cli::client::{AccessStatus, ApiError, DarkeyClient, NoAccess};
 use darkey_cli::config::{self, Config};
 use darkey_cli::duration::{format_duration, parse_ttl};
 use darkey_cli::proxy::{Proxy, RouteTable, SecretSource};
@@ -72,16 +72,21 @@ enum Command {
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
-    /// Show this agent and the projects it may use now, with when temporary grants end
+    /// Show this agent, the projects it may use now and the single secrets granted to it, with
+    /// when temporary grants end
     Me,
-    /// Ask the owner for access to a project; they answer Yes/No in the Darkey desktop app.
+    /// Ask the owner for access to one secret (key) of a project; they answer Yes/No in the
+    /// Darkey desktop app. A yes opens that secret only, never the rest of the project.
     ///
     /// With --wait, exits 0 when approved, 3 when denied, 4 when the request expired.
     Request {
         /// Project id or name [default: from the configuration]
         #[arg(long, conflicts_with = "id")]
         project: Option<String>,
-        /// Why you need it: what you will do, for which task, with which secrets (1-500 chars).
+        /// Exact name of the secret you need, e.g. STRIPE_KEY. One request per secret.
+        #[arg(long, required_unless_present = "id", conflicts_with = "id")]
+        secret: Option<String>,
+        /// Why you need it: what you will do with this secret, for which task (1-500 chars).
         /// The owner reads it in the popup.
         #[arg(long, required_unless_present = "id", conflicts_with = "id")]
         reason: Option<String>,
@@ -655,12 +660,30 @@ async fn me(s: &Settings) -> Result<()> {
     let me = s.client()?.me(&s.agent_token()?).await?;
     println!("agent:    {} ({})", me.name, me.id);
     if me.projects.is_empty() {
-        println!("projects: none (ask for one with `darkey request`)");
+        println!("projects: none");
     } else {
         println!("projects:");
         let width = me.projects.iter().map(|p| p.name.len()).max().unwrap_or(0);
         for p in &me.projects {
             println!("  {:width$}  {}  {}", p.name, p.id, grant_end(p.expires_at));
+        }
+    }
+    if me.secrets.is_empty() {
+        println!("secrets:  none granted one by one (ask with `darkey request --secret NAME`)");
+    } else {
+        println!("secrets (granted one by one, the rest of their project stays closed):");
+        let labels: Vec<String> = me
+            .secrets
+            .iter()
+            .map(|g| format!("{}/{}", g.project_name, g.name))
+            .collect();
+        let width = labels.iter().map(String::len).max().unwrap_or(0);
+        for (g, label) in me.secrets.iter().zip(&labels) {
+            println!(
+                "  {label:width$}  {}  {}",
+                g.project_id,
+                grant_end(Some(g.expires_at))
+            );
         }
     }
     Ok(())
@@ -676,6 +699,7 @@ const MAX_WAIT_SECS: i64 = 600;
 async fn request(
     s: &Settings,
     project: Option<String>,
+    secret: Option<String>,
     reason: Option<String>,
     ttl: u64,
     wait: bool,
@@ -687,12 +711,13 @@ async fn request(
         Some(id) => (id, unix_now() + MAX_WAIT_SECS),
         None => {
             let project = s.project(project)?;
+            let secret = secret.context("--secret is required")?;
             let reason = reason.context("--reason is required")?;
             let created = client
-                .request_access(&token, &project, &reason, ttl)
+                .request_access(&token, &project, &secret, &reason, ttl)
                 .await?;
             eprintln!(
-                "Access request sent for project {project} ({} once approved). The owner answers in the Darkey desktop app.",
+                "Access request sent for {secret} in project {project} ({} once approved, that secret only). The owner answers in the Darkey desktop app.",
                 format_duration(ttl)
             );
             if !wait {
@@ -715,6 +740,7 @@ async fn request(
         println!("{}\t{}", st.id, st.status);
         if st.status == "approved" {
             println!("access: {}", grant_end(st.granted_until));
+            print_use_hint(&st);
         }
         return Ok(0);
     }
@@ -748,6 +774,7 @@ async fn request(
             "approved" => {
                 clear(tty);
                 println!("approved\t{}", grant_end(st.granted_until));
+                print_use_hint(&st);
                 return Ok(0);
             }
             "denied" => {
@@ -785,6 +812,40 @@ async fn request(
     }
 }
 
+/// How to use a secret just granted: `run` takes the project id, and only that secret resolves.
+fn print_use_hint(st: &AccessStatus) {
+    if let Some(secret) = &st.secret {
+        eprintln!(
+            "Use it with: darkey run --project {} --only {secret} -- <command>",
+            st.project_id
+        );
+    }
+}
+
+/// `darkey run` refused: one `darkey request` per secret it needs.
+fn no_access_hint(project: &str, e: &NoAccess) -> String {
+    let reason = "<what you will do with it, for which task>";
+    if e.secrets.is_empty() {
+        format!(
+            "hint: ask the owner for the one secret you need (repeat per secret) with\n  darkey request --project {project} --secret <NAME> --reason \"{reason}\" --wait"
+        )
+    } else {
+        let lines: Vec<String> = e
+            .secrets
+            .iter()
+            .map(|name| {
+                format!(
+                    "  darkey request --project {project} --secret {name} --reason \"{reason}\" --wait"
+                )
+            })
+            .collect();
+        format!(
+            "hint: if the task needs them, ask the owner, one request per secret:\n{}",
+            lines.join("\n")
+        )
+    }
+}
+
 fn route_table(s: &Settings) -> Result<RouteTable> {
     RouteTable::new(s.config.proxy.presets.as_deref(), &s.config.proxy.routes)
 }
@@ -814,25 +875,26 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 .await
             {
                 Ok(r) => r,
-                Err(e) if e.is::<NoAccess>() => {
-                    eprintln!("darkey: {e}");
-                    eprintln!(
-                        "hint: ask the owner for access with\n  darkey request --project {project} --reason \"<what you will do, for which task, with which secrets>\" --wait"
-                    );
+                Err(e) => {
+                    let Some(na) = e.downcast_ref::<NoAccess>() else {
+                        return Err(e);
+                    };
+                    eprintln!("darkey: {na}");
+                    eprintln!("{}", no_access_hint(&project, na));
                     return Ok(1);
                 }
-                Err(e) => return Err(e),
             };
             return run::run_streaming(&resolved, &cmd).await;
         }
         Command::Me => me(&s).await?,
         Command::Request {
             project,
+            secret,
             reason,
             ttl,
             wait,
             id,
-        } => return request(&s, project, reason, ttl, wait, id).await,
+        } => return request(&s, project, secret, reason, ttl, wait, id).await,
         Command::Proxy { listen, project } => {
             let source = SecretSource::Remote {
                 client: s.client()?,

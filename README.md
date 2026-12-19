@@ -5,7 +5,7 @@ La CLI `darkey`, en Rust. Elle permet à un agent IA d'**utiliser** des secrets 
 - `darkey run` injecte les secrets dans l'environnement d'un processus enfant et masque sa sortie ; les secrets fichiers (`.p8`, `.p12`, `.pem`…) lui sont passés sous forme de chemin ;
 - `darkey proxy` est un proxy HTTP local qui ajoute la clé aux requêtes vers des hôtes autorisés (mode recommandé) ;
 - `darkey mcp` expose ces mécanismes comme outils MCP (Claude, Cursor…) ;
-- `darkey request` demande au propriétaire l'accès à un projet ; il répond Oui/Non dans une fenêtre de l'app desktop.
+- `darkey request` demande au propriétaire l'accès à **une clé** (un secret) d'un projet ; il répond Oui/Non dans une fenêtre de l'app desktop, et un « oui » n'ouvre que cette clé.
 
 Conception : voir `docs/DESIGN.md` dans `darkey-core` (sections 5 et 6). Licence : MIT.
 
@@ -57,7 +57,8 @@ darkey run --only OPENAI_API_KEY -- npm test
 - Les sorties standard et d'erreur de l'enfant passent par un **filtre de masquage** : toute occurrence d'une valeur, de son encodage base64 (standard ou URL, avec ou sans `=`, y compris au milieu d'un texte encodé comme `user:CLE` dans un en-tête `Basic`) ou de son encodage URL (`%2B`, `%2b`, `+` pour l'espace) est remplacée par `[darkey:NOM]`. Une valeur coupée entre deux écritures est quand même masquée.
 - Le code de sortie de l'enfant est renvoyé tel quel ; s'il est tué par un signal, `darkey` sort avec `128 + signal`, comme un shell. `SIGTERM`, `SIGHUP`, `SIGUSR1/2` sont relayés à l'enfant ; `Ctrl-C` lui parvient directement par le terminal.
 - Les variables `DARKEY_*` sont retirées de l'environnement de l'enfant.
-- Si le token d'agent n'a pas (ou plus) accès au projet, `darkey run` sort avec le code 1 et propose la commande `darkey request --project … --reason "…" --wait` (voir plus bas).
+- Si le token d'agent n'a pas (ou plus) accès au projet, `darkey run` sort avec le code 1 et propose la commande `darkey request --project … --secret NOM --reason "…" --wait` (voir plus bas) ; avec `--only`, une commande par secret manquant, avec son nom.
+- Avec seulement certaines clés d'un projet accordées (demandes approuvées), `darkey run --project ID` injecte ces clés-là, et elles seules ; `--only` sur une autre clé du projet échoue avec le même conseil.
 
 ### Secrets fichiers (`.p8`, `.p12`, `.pem`, JSON de compte de service…)
 
@@ -139,32 +140,36 @@ ou, dans un fichier de configuration MCP :
 | `list_secrets` | `project?` | Secrets du projet (`name`, `kind` = `text` ou `file`, `filename` pour un fichier) et routes du proxy. **Jamais de valeurs.** |
 | `run_with_secrets` | `command`, `project?`, `only?`, `cwd?`, `timeout_secs?` | Lance une commande shell avec les secrets dans son environnement (fichiers = chemins, comme `darkey run`) ; renvoie le code de sortie et la sortie masquée (limite de temps, sortie plafonnée à 256 Kio). |
 | `http_request_with_secret` | `path`, `method?`, `headers?`, `body?`, `project?` | Requête HTTP via la logique du proxy (`path` = préfixe de route + chemin, ex. `/openai/v1/models`) ; réponse masquée. |
-| `request_access` | `project`, `reason`, `ttl_secs?` (3600, 60 à 86400) | Demande l'accès à un projet au propriétaire ; renvoie `id`, `status` (`pending`) et `expires_at`. |
-| `access_status` | `id` | `pending`, `approved` (avec `granted_until`), `denied` ou `expired`. |
-| `whoami` | — | Nom de l'agent et projets utilisables (`expires_at` d'un accès temporaire). |
+| `request_access` | `project`, `secret`, `reason`, `ttl_secs?` (3600, 60 à 86400) | Demande au propriétaire l'accès à une clé ; renvoie `id`, `status` (`pending`) et `expires_at`. Un « oui » n'ouvre que cette clé. |
+| `access_status` | `id` | `project_id`, `secret`, et `pending`, `approved` (avec `granted_until`), `denied` ou `expired`. |
+| `whoami` | — | Nom de l'agent, projets utilisables en entier (`projects`, `expires_at` d'un accès temporaire) et clés accordées une à une (`secrets`). |
 
 Aucun outil ne renvoie une valeur en clair. Quand un outil échoue faute d'accès, son message indique d'utiliser `request_access`. Les descriptions des outils demandent au modèle une raison honnête et précise, et précisent qu'un refus est définitif.
 
 ## Demander un accès (`darkey me`, `darkey request`)
 
-Un token d'agent n'accède qu'aux projets que le propriétaire lui a attribués. Pour un autre projet, ou quand un accès temporaire a expiré, l'agent **demande** : le propriétaire voit une grande fenêtre bloquante dans l'app desktop (agent, projet, raison, durée) et clique **Refuser** ou **Autoriser**.
+Un token d'agent n'accède qu'aux projets que le propriétaire lui a attribués. Pour une clé d'un autre projet, ou quand un accès temporaire a expiré, l'agent **demande cette clé** : le propriétaire voit une grande fenêtre bloquante dans l'app desktop (agent, clé, projet, raison, durée) et clique **Refuser** ou **Autoriser**. Un « oui » ouvre **cette clé seule**, pour la durée demandée, jamais le reste du projet : une demande par clé.
 
 ```bash
 darkey me
 # agent:    ci (3b1f…)
 # projects:
-#   ios      6d0c…  permanent
-#   billing  91aa…  until 1766150000 (in 42m)
+#   ios  6d0c…  permanent
+# secrets (granted one by one, the rest of their project stays closed):
+#   billing/STRIPE_SECRET_KEY  91aa…  until 1766150000 (in 42m)
 
-darkey request --project billing --reason "Synchroniser les prix Stripe demandés par l'utilisateur (STRIPE_SECRET_KEY)." --ttl 30m --wait
+darkey request --project billing --secret STRIPE_SECRET_KEY --reason "Synchroniser les prix Stripe demandés par l'utilisateur." --ttl 30m --wait
+# approved	until 1766150000 (in 30m)
+# (stderr) Use it with: darkey run --project 91aa… --only STRIPE_SECRET_KEY -- <command>
 ```
 
-- `--project` : identifiant **ou nom** du projet (par défaut, celui de la configuration).
+- `--project` : identifiant **ou nom** du projet (par défaut, celui de la configuration). `darkey run` prend ensuite l'identifiant, rappelé après l'approbation.
+- `--secret` : nom exact de la clé (obligatoire). Pour plusieurs clés, une demande chacune.
 - `--reason` : 1 à 500 caractères, affichés tels quels au propriétaire et conservés dans le journal d'audit. Ne jamais y mettre de secret.
 - `--ttl` : durée de l'accès s'il est accordé : `30m`, `1h`, `2h30m`, `1d` ou un nombre de secondes, de 1 min à 24 h (défaut `1h`).
 - Sans `--wait` : affiche `<id>\tpending` et rend la main. `darkey request --id <id>` affiche ensuite l'état, `darkey request --id <id> --wait` l'attend.
-- Avec `--wait` : interroge l'API toutes les 2 s jusqu'à la réponse, au plus jusqu'à l'expiration de la demande (10 min). Un indicateur s'affiche sur la sortie d'erreur si c'est un terminal. Codes de sortie : **0** accordé (affiche `approved\tuntil …` ou `permanent`), **3** refusé, **4** expiré sans réponse, **1** erreur.
-- Erreurs : projet inconnu (404), accès déjà présent ou demande déjà en attente pour ce projet (409), déjà 3 demandes en attente (429), token d'agent révoqué ou expiré (401).
+- Avec `--wait` : interroge l'API toutes les 2 s jusqu'à la réponse, au plus jusqu'à l'expiration de la demande (10 min). Un indicateur s'affiche sur la sortie d'erreur si c'est un terminal. Codes de sortie : **0** accordé (affiche `approved\tuntil …`, puis sur la sortie d'erreur la commande `darkey run` à utiliser), **3** refusé, **4** expiré sans réponse, **1** erreur.
+- Erreurs : projet ou clé inconnus (404), clé déjà lisible (projet entier ou accès en cours) ou demande déjà en attente pour cette clé (409), déjà 3 demandes en attente (429), token d'agent révoqué ou expiré (401).
 
 ## Commandes propriétaire (facultatif)
 
