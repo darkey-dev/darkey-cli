@@ -1,0 +1,110 @@
+name: Release
+
+# Builds the darkey binary for Linux, macOS and Windows and publishes the archives (plus their
+# SHA-256 sums) to a GitHub Release named after the tag. Start it by pushing a tag such as v0.1.0
+# (it must match the version in Cargo.toml), or by hand from the Actions tab.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build and publish (e.g. v0.1.0); created on main if it does not exist
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  BIN: darkey
+  TAG: ${{ inputs.tag || github.ref_name }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --bin ${{ env.BIN }} --target ${{ matrix.target }}
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="$BIN-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/$BIN" README.md LICENSE "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          name="$BIN-$TAG-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/$BIN.exe" README.md LICENSE "$name/"
+          7z a "$name.zip" "$name" > /dev/null
+          sha256sum "$name.zip" > "$name.zip.sha256"
+          echo "ASSET=$name.zip" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l dist
+          cat > notes.md <<'NOTES'
+          Le CLI Darkey (`darkey`) : il permet à un agent IA d'utiliser des secrets sans jamais les voir.
+
+          | Système | Fichier |
+          |---|---|
+          | Linux x86_64 | `darkey-*-x86_64-unknown-linux-gnu.tar.gz` |
+          | Linux ARM64 | `darkey-*-aarch64-unknown-linux-gnu.tar.gz` |
+          | macOS Apple Silicon | `darkey-*-aarch64-apple-darwin.tar.gz` |
+          | macOS Intel | `darkey-*-x86_64-apple-darwin.tar.gz` |
+          | Windows x86_64 | `darkey-*-x86_64-pc-windows-msvc.zip` |
+
+          Chaque archive a son fichier `.sha256` (vérification : `shasum -a 256 -c <fichier>.sha256`).
+
+          Installation (Linux / macOS) : décompressez l'archive, puis placez `darkey` dans un dossier du `PATH`, par exemple `sudo install darkey-*/darkey /usr/local/bin/`. Sur macOS, le binaire n'est pas encore notarié : si macOS le bloque, lancez `xattr -d com.apple.quarantine /usr/local/bin/darkey`. Sur Windows, SmartScreen peut afficher un avertissement : « Informations complémentaires → Exécuter quand même ».
+
+          L'app desktop Darkey (coffre, projets, agents, demandes d'accès) : https://github.com/darkey-dev/darkey-desktop/releases
+          Documentation : https://darkey.juleslofficial.fr/docs
+          NOTES
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Darkey CLI $TAG" --notes-file notes.md
+          fi
