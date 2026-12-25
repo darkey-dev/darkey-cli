@@ -473,6 +473,9 @@ async fn mcp_tools_never_return_values() {
         "request_access",
         "access_status",
         "whoami",
+        "ssh_hosts",
+        "ssh_exec",
+        "ssh_result",
     ] {
         assert!(names.contains(&t), "{names:?}");
     }
@@ -1456,4 +1459,247 @@ async fn keys_lists_every_project_and_what_the_agent_may_use() {
         "{}",
         unknown.stderr
     );
+}
+
+/// A real OpenSSH server for the current user, on a free port, with a fresh key that may log in.
+/// `None` where sshd is not installed.
+#[cfg(unix)]
+struct Sshd {
+    port: u16,
+    user: String,
+    client_key: String,
+    _child: tokio::process::Child,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+async fn sshd() -> Option<Sshd> {
+    const SSHD: &str = "/usr/sbin/sshd";
+    if !Path::new(SSHD).exists() {
+        eprintln!("{SSHD} not found, skipping");
+        return None;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    for name in ["host", "client"] {
+        let ok = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f", &path(name)])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    std::fs::write(
+        path("config"),
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile none\nStrictModes no\nUsePAM no\nPasswordAuthentication no\nPermitRootLogin yes\n",
+            path("host"),
+            path("client.pub"),
+        ),
+    )
+    .unwrap();
+    // Root's sshd wants its privilege separation directory.
+    let _ = std::fs::create_dir_all("/run/sshd");
+    let child = Command::new(SSHD)
+        .args(["-D", "-e", "-f", &path("config")])
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    for _ in 0..100 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let user = std::process::Command::new("id")
+        .arg("-un")
+        .output()
+        .unwrap();
+    Some(Sshd {
+        port,
+        user: String::from_utf8(user.stdout).unwrap().trim().to_owned(),
+        client_key: std::fs::read_to_string(path("client")).unwrap(),
+        _child: child,
+        _dir: dir,
+    })
+}
+
+/// Waits for a command to reach the owner, and answers.
+async fn owner_answers_ssh(env: &Env, decision: &str) -> Value {
+    let c = owner_client(env);
+    for _ in 0..100 {
+        let list = c
+            .call(Method::GET, "/v1/ssh/requests", Some(&env.owner), None)
+            .await
+            .unwrap();
+        if let Some(r) = list.as_array().unwrap().first() {
+            let id = r["id"].as_str().unwrap();
+            c.call(
+                Method::POST,
+                &format!("/v1/ssh/requests/{id}/{decision}"),
+                Some(&env.owner),
+                None,
+            )
+            .await
+            .unwrap();
+            return r.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no SSH request");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn ssh_commands_run_on_a_real_server_once_approved() {
+    let Some(sshd) = sshd().await else { return };
+    let env = start().await;
+    login(&env).await;
+
+    let out = darkey(&env.config, &["ssh", "hosts"], None).await;
+    assert_eq!(out.code, 1, "needs the permission");
+    assert!(out.stderr.contains("ssh.exec"), "{}", out.stderr);
+
+    let c = owner_client(&env);
+    let owner = Some(env.owner.as_str());
+    let post = |path: &'static str, body: Value| c.call(Method::POST, path, owner, Some(body));
+    let agent = post(
+        "/v1/agents",
+        json!({ "name": "ops", "projects": [], "permissions": ["ssh.exec"] }),
+    )
+    .await
+    .unwrap();
+    let mut cfg = darkey_cli::config::Config::load(&env.config).unwrap();
+    cfg.token = Some(Zeroizing::new(agent["token"].as_str().unwrap().to_owned()));
+    cfg.save(&env.config).unwrap();
+    c.call(
+        Method::PUT,
+        &format!("/v1/projects/{}/secrets/SSH_KEY", env.project),
+        owner,
+        Some(json!({ "value": sshd.client_key })),
+    )
+    .await
+    .unwrap();
+    let probe = post(
+        "/v1/ssh/probe",
+        json!({ "address": "127.0.0.1", "port": sshd.port }),
+    )
+    .await
+    .unwrap();
+    post(
+        "/v1/ssh/hosts",
+        json!({
+            "project_id": env.project, "name": "web", "address": "127.0.0.1", "port": sshd.port,
+            "username": sshd.user, "secret_name": "SSH_KEY", "host_key": probe["host_key"],
+        }),
+    )
+    .await
+    .unwrap();
+
+    let out = darkey(&env.config, &["ssh", "hosts"], None).await;
+    assert_eq!(out.stdout, format!("web\t{}\n", sshd.user));
+
+    // A secret of the vault, found in a file of the server.
+    let dotenv = sshd._dir.path().join("env");
+    std::fs::write(&dotenv, format!("key={OPENAI}\n")).unwrap();
+    let command = format!("cat {}; echo warn >&2; exit 7", dotenv.display());
+    let exec = |command: &str| {
+        spawn_darkey(
+            &env.config,
+            &["ssh", "exec", "web", "--reason", "e2e", "--", command],
+        )
+    };
+    let run = exec(&command);
+    let asked = owner_answers_ssh(&env, "approve").await;
+    assert_eq!(asked["command"], json!(command));
+    assert_eq!(asked["reason"], "e2e");
+    let out = run.await.unwrap();
+    assert_eq!(out.code, 7, "{}", out.stderr);
+    assert_eq!(out.stdout, "key=[darkey:OPENAI_API_KEY]\n");
+    assert!(out.stderr.ends_with("warn\n"), "{}", out.stderr);
+
+    let run = exec("uptime");
+    owner_answers_ssh(&env, "deny").await;
+    let out = run.await.unwrap();
+    assert_eq!((out.code, out.stdout.as_str()), (3, ""));
+
+    let out = exec("sudo reboot").await.unwrap();
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("filters"), "{}", out.stderr);
+
+    let out = darkey(
+        &env.config,
+        &["ssh", "exec", "nope", "--reason", "e2e", "--", "ls"],
+        None,
+    )
+    .await;
+    assert!(out.stderr.contains("darkey ssh hosts"), "{}", out.stderr);
+
+    // The same through MCP.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_darkey"))
+        .arg("mcp")
+        .env("DARKEY_CONFIG", &env.config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    mcp_call(
+        &mut lines,
+        &mut stdin,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e", "version": "0" }
+        }),
+    )
+    .await;
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    let content = |v: Value| -> Value {
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let asked = content(
+        mcp_call(
+            &mut lines,
+            &mut stdin,
+            2,
+            "tools/call",
+            json!({ "name": "ssh_exec", "arguments": { "host": "web", "command": command, "reason": "e2e" } }),
+        )
+        .await,
+    );
+    assert_eq!(asked["status"], "pending");
+    owner_answers_ssh(&env, "approve").await;
+    let done = content(
+        mcp_call(
+            &mut lines,
+            &mut stdin,
+            3,
+            "tools/call",
+            json!({ "name": "ssh_result", "arguments": { "id": asked["id"] } }),
+        )
+        .await,
+    );
+    assert_eq!(
+        (&done["status"], &done["exit_code"]),
+        (&json!("done"), &json!(7))
+    );
+    assert_eq!(done["stdout"], "key=[darkey:OPENAI_API_KEY]\n");
 }

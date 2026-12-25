@@ -1,7 +1,7 @@
 //! `darkey` CLI: `run`, local injection proxy, MCP server, access requests, and a few owner
 //! commands.
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -112,6 +112,10 @@ enum Command {
         #[arg(long, value_name = "REQUEST_ID")]
         id: Option<String>,
     },
+    /// Run commands on the owner's servers through Darkey, which holds the keys. The owner
+    /// approves each command in the desktop app
+    #[command(subcommand)]
+    Ssh(SshCmd),
     /// Local HTTP proxy that adds credentials to requests for allowlisted hosts (text secrets
     /// only)
     Proxy {
@@ -122,7 +126,7 @@ enum Command {
         project: Option<String>,
     },
     /// MCP server over stdio (list_secrets, run_with_secrets, http_request_with_secret,
-    /// list_keys, request_access, access_status, whoami)
+    /// list_keys, request_access, access_status, whoami, ssh_hosts, ssh_exec, ssh_result)
     Mcp {
         /// Default project id for the tools [default: from the configuration]
         #[arg(long)]
@@ -140,6 +144,38 @@ enum Command {
     /// Manage agent tokens (owner)
     #[command(subcommand)]
     Agents(AgentsCmd),
+}
+
+#[derive(Subcommand)]
+enum SshCmd {
+    /// List the servers this agent may ask to run commands on
+    Hosts,
+    /// Ask the owner to run a command on a server, wait for the answer, then print its output
+    /// (secrets masked) and exit with its exit code.
+    ///
+    /// The command runs in the login shell of the server's user, without a terminal and with no
+    /// input. Exits 3 when the owner denied it, 4 when they did not answer within 10 minutes.
+    Exec {
+        /// Server name (see `darkey ssh hosts`)
+        host: String,
+        /// What the command is for, in which task (1-500 chars). The owner reads it in the popup
+        #[arg(long)]
+        reason: String,
+        /// Stop the command after this many seconds (1 to 600)
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        timeout: u64,
+        /// Print the request id and return at once; read the output with `darkey ssh result`
+        #[arg(long)]
+        no_wait: bool,
+        /// One quoted argument is sent as is; several are joined with spaces, like ssh does
+        #[arg(last = true, required = true, value_name = "CMD")]
+        cmd: Vec<String>,
+    },
+    /// Wait for a command already asked for, then print its output like `exec`
+    Result {
+        /// Request id printed by `darkey ssh exec`
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -199,7 +235,8 @@ enum AgentsCmd {
         #[arg(long)]
         ttl_secs: Option<i64>,
         /// Optional ability (repeatable). keys.list: list every project and its key names
-        /// with `darkey keys`, never a value
+        /// with `darkey keys`, never a value. ssh.exec: ask to run commands on the servers saved
+        /// in the app, with `darkey ssh`
         #[arg(long = "permission", value_name = "PERMISSION")]
         permissions: Vec<String>,
     },
@@ -903,6 +940,81 @@ async fn request(
     }
 }
 
+async fn ssh(s: &Settings, cmd: SshCmd) -> Result<i32> {
+    let client = s.client()?;
+    let token = s.agent_token()?;
+    let (id, wait_secs) = match cmd {
+        SshCmd::Hosts => {
+            let hosts = client.ssh_hosts(&token).await?;
+            if hosts.is_empty() {
+                eprintln!("No servers yet: the owner adds them in the Darkey app, under Serveurs.");
+            }
+            for h in hosts {
+                println!("{}\t{}", h.name, h.username);
+            }
+            return Ok(0);
+        }
+        SshCmd::Exec {
+            host,
+            reason,
+            timeout,
+            no_wait,
+            cmd,
+        } => {
+            let asked = client
+                .ssh_exec(&token, &host, &cmd.join(" "), &reason, timeout)
+                .await?;
+            if no_wait {
+                println!("{}\t{}", asked.id, asked.status);
+                eprintln!("Read the result with `darkey ssh result {}`.", asked.id);
+                return Ok(0);
+            }
+            if asked.status == "pending" {
+                eprintln!(
+                    "Waiting for the owner's answer in the Darkey app (if interrupted: darkey ssh result {}).",
+                    asked.id
+                );
+            }
+            (asked.id, timeout)
+        }
+        SshCmd::Result { id } => (id, 600),
+    };
+    // The answer, then the connection (at most 30 s) and the command.
+    let limit = Duration::from_secs(MAX_WAIT_SECS as u64 + 60 + wait_secs);
+    let r = client.ssh_wait(&token, &id, limit).await?;
+    match r.status.as_str() {
+        "done" => {
+            print!("{}", r.stdout);
+            eprint!("{}", r.stderr);
+            std::io::stdout().flush()?;
+            if r.truncated {
+                eprintln!("darkey: output cut at 256 KiB");
+            }
+            if r.timed_out {
+                eprintln!("darkey: stopped after its timeout");
+                return Ok(124);
+            }
+            Ok(r.exit_code.map_or(255, |c| c as i32))
+        }
+        "denied" => {
+            eprintln!(
+                "darkey: the owner refused this command. This is final for this task: do not ask again or look for another way."
+            );
+            Ok(EXIT_DENIED)
+        }
+        "expired" => {
+            eprintln!("darkey: the owner did not answer in time, the command was not run.");
+            Ok(EXIT_EXPIRED)
+        }
+        "failed" => bail!(
+            "the command could not run on {}: {}",
+            r.host,
+            r.error.unwrap_or_default()
+        ),
+        other => bail!("the command is still {other}: try `darkey ssh result {id}` again"),
+    }
+}
+
 /// How to use what was just granted: `run` takes the project id; for a secret, only that secret
 /// resolves.
 fn print_use_hint(st: &AccessStatus) {
@@ -992,6 +1104,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
             wait,
             id,
         } => return request(&s, project, secret, reason, ttl, wait, id).await,
+        Command::Ssh(cmd) => return ssh(&s, cmd).await,
         Command::Proxy { listen, project } => {
             let source = SecretSource::Remote {
                 client: s.client()?,

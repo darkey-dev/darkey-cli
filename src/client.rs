@@ -135,6 +135,44 @@ pub struct AccessStatus {
     pub granted_until: Option<i64>,
 }
 
+/// A server the agent may ask to run commands on.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SshHost {
+    pub name: String,
+    pub username: String,
+    pub project_id: String,
+}
+
+/// A command asked for on a server, then its result. Secrets are already masked by the server.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SshExec {
+    pub id: String,
+    /// `pending`, `denied`, `expired`, `running`, `done` or `failed`.
+    pub status: String,
+    pub host: String,
+    pub command: String,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Why Darkey could not run it, when `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SshExec {
+    pub fn is_over(&self) -> bool {
+        !matches!(self.status.as_str(), "pending" | "running")
+    }
+}
+
 /// The agent token may not read what was asked: the project is not in its scope and no secret
 /// of it is granted, or (with `secrets`) those secrets are not granted or do not exist.
 /// Callers add how to ask for access (`darkey request --secret`, or the MCP tool).
@@ -408,6 +446,87 @@ impl DarkeyClient {
         serde_json::from_value(v).context("unexpected response from /v1/agent/access-requests")
     }
 
+    pub async fn ssh_hosts(&self, token: &str) -> Result<Vec<SshHost>> {
+        let v = self
+            .call(Method::GET, "/v1/agent/ssh/hosts", Some(token), None)
+            .await
+            .map_err(ssh_error)?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/ssh/hosts")
+    }
+
+    /// Asks the owner to run `command` on the server `host`. Darkey runs it once approved.
+    pub async fn ssh_exec(
+        &self,
+        token: &str,
+        host: &str,
+        command: &str,
+        reason: &str,
+        timeout_secs: u64,
+    ) -> Result<SshExec> {
+        let body = json!({
+            "host": host, "command": command, "reason": reason, "timeout_secs": timeout_secs,
+        });
+        let v = self
+            .call(Method::POST, "/v1/agent/ssh/exec", Some(token), Some(body))
+            .await
+            .map_err(|e| match e.downcast_ref::<ApiError>() {
+                Some(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    message,
+                    ..
+                }) if !message.is_empty() => {
+                    anyhow!("no server named {host}: list them with `darkey ssh hosts`")
+                }
+                Some(ApiError {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    ..
+                }) => {
+                    anyhow!("this agent already has 3 commands waiting or running; wait for them")
+                }
+                _ => ssh_error(e),
+            })?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/ssh/exec")
+    }
+
+    pub async fn ssh_result(&self, token: &str, id: &str) -> Result<SshExec> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            bail!("invalid request id {id:?}");
+        }
+        let v = self
+            .call(
+                Method::GET,
+                &format!("/v1/agent/ssh/exec/{id}"),
+                Some(token),
+                None,
+            )
+            .await
+            .map_err(|e| match e.downcast_ref::<ApiError>() {
+                Some(ApiError {
+                    status: StatusCode::NOT_FOUND,
+                    ..
+                }) => anyhow!(
+                    "command {id} not found: results are kept 15 minutes, and only for the agent that asked"
+                ),
+                _ => ssh_error(e),
+            })?;
+        serde_json::from_value(v).context("unexpected response from /v1/agent/ssh/exec")
+    }
+
+    /// Polls a command until it is over, or until `limit`. Rides out brief network failures.
+    pub async fn ssh_wait(&self, token: &str, id: &str, limit: Duration) -> Result<SshExec> {
+        let deadline = std::time::Instant::now() + limit;
+        let mut failures = 0;
+        loop {
+            match self.ssh_result(token, id).await {
+                Ok(r) if r.is_over() || std::time::Instant::now() >= deadline => return Ok(r),
+                Ok(_) => failures = 0,
+                Err(e) if e.to_string().starts_with(UNREACHABLE) && failures < 3 => failures += 1,
+                Err(e) => return Err(e),
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
     /// Generic JSON call, for owner commands. Responses may contain secrets (`secrets get`).
     pub async fn call(
         &self,
@@ -442,6 +561,22 @@ fn agent_error(e: anyhow::Error) -> anyhow::Error {
             "darkey-api: 401: this agent token is missing, expired or revoked; ask the owner for a new one and run `darkey login`"
         ),
         _ => e,
+    }
+}
+
+fn ssh_error(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<ApiError>() {
+        // An unknown route has no JSON message.
+        Some(ApiError {
+            status: StatusCode::NOT_FOUND,
+            message,
+            ..
+        }) if message.is_empty() => {
+            anyhow!(
+                "this Darkey server has no SSH support yet: update the Darkey app or darkey-api"
+            )
+        }
+        _ => agent_error(e),
     }
 }
 
@@ -504,6 +639,8 @@ async fn check(res: reqwest::Response) -> Result<reqwest::Response> {
     .into())
 }
 
+const UNREACHABLE: &str = "cannot reach darkey-api";
+
 fn describe_send_error(e: reqwest::Error) -> anyhow::Error {
     let mut msg = e.to_string();
     let mut source = std::error::Error::source(&e);
@@ -512,7 +649,7 @@ fn describe_send_error(e: reqwest::Error) -> anyhow::Error {
         msg.push_str(&s.to_string());
         source = s.source();
     }
-    anyhow!("cannot reach darkey-api: {msg}")
+    anyhow!("{UNREACHABLE}: {msg}")
 }
 
 #[cfg(test)]

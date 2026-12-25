@@ -4,6 +4,7 @@ La CLI `darkey`, en Rust. Elle permet à un agent IA d'**utiliser** des secrets 
 
 - `darkey run` injecte les secrets dans l'environnement d'un processus enfant et masque sa sortie ; les secrets fichiers (`.p8`, `.p12`, `.pem`…) lui sont passés sous forme de chemin ;
 - `darkey proxy` est un proxy HTTP local qui ajoute la clé aux requêtes vers des hôtes autorisés (mode recommandé) ;
+- `darkey ssh` lance une commande sur un serveur du propriétaire, une fois qu'il l'a approuvée, sans donner la clé SSH à l'agent ;
 - `darkey mcp` expose ces mécanismes comme outils MCP (Claude, Cursor…) ;
 - `darkey keys` liste tous les projets et les noms de leurs clés (jamais de valeur), pour que l'agent trouve lui-même quoi demander ;
 - `darkey request` demande au propriétaire l'accès à **une clé** (un secret) d'un projet, ou si la tâche le justifie au projet entier ; il répond Oui/Non dans une fenêtre de l'app desktop et choisit la durée, et un « oui » n'ouvre que ce qui est demandé.
@@ -144,9 +145,31 @@ ou, dans un fichier de configuration MCP :
 | `list_keys` | `project?` (id ou nom) | Tous les projets du coffre et les **noms** de leurs clés : `projects[].{id, name, access` (`full`, `partial` ou `none`)`, expires_at, secrets[].{name, kind, access, expires_at}}`. **Jamais de valeurs**, ni de nom de fichier. La description demande à l'agent de l'appeler avant `request_access` pour trouver lui-même les noms exacts, sans les demander à l'utilisateur. |
 | `request_access` | `project`, `secret?`, `reason`, `ttl_secs?` (3600, 60 à 7 776 000 = 90 j) | Demande au propriétaire l'accès à une clé, ou sans `secret` au projet entier ; renvoie `id`, `status` (`pending`) et `expires_at`. Un « oui » n'ouvre que ce qui est demandé. `ttl_secs` n'est qu'une proposition : le propriétaire choisit la durée. La description demande de préférer une seule clé. |
 | `access_status` | `id` | `project_id`, `secret` (`null` pour le projet entier), et `pending`, `approved` (avec `granted_until`, la fin réelle de l'accès), `denied` ou `expired`. |
+| `ssh_hosts` | — | Serveurs sur lesquels demander une commande (nom, utilisateur), jamais l'adresse ni la clé. |
+| `ssh_exec` | `host`, `command`, `reason`, `timeout_secs?` (60, 600 au plus) | Demande au propriétaire de lancer **une** commande sur un serveur ; renvoie `id` et `status`. |
+| `ssh_result` | `id` | Attend jusqu'à 25 s, puis renvoie l'état ou le code de sortie et la sortie masquée. |
 | `whoami` | — | Nom de l'agent, projets utilisables en entier (`projects`, `expires_at` d'un accès temporaire) et clés accordées une à une (`secrets`). |
 
 Aucun outil ne renvoie une valeur en clair. Quand un outil échoue faute d'accès, son message indique d'utiliser `request_access`. Les descriptions des outils demandent au modèle une raison honnête et précise, et précisent qu'un refus est définitif.
+
+## Commandes sur un serveur (`darkey ssh`)
+
+L'agent peut lancer une commande sur un serveur enregistré dans l'app desktop (page **Serveurs**), sans avoir la clé SSH ni se connecter lui-même : le propriétaire lit la commande dans une fenêtre et répond, Darkey se connecte en SSH, la lance, et rend la sortie. L'agent doit avoir la permission `ssh.exec` (« Commandes SSH » à sa création).
+
+```bash
+darkey ssh hosts
+# web	deploy
+
+darkey ssh exec web --reason "Vérifier que le déploiement demandé a démarré." -- 'docker ps --filter name=api'
+# (stderr) Waiting for the owner's answer in the Darkey app (if interrupted: darkey ssh result 3f…).
+# CONTAINER ID   IMAGE …
+```
+
+- `exec` attend la réponse, affiche les sorties standard et d'erreur, et sort avec le **code de la commande**. Autres codes : **3** refusée par le propriétaire, **4** sans réponse après 10 min, **124** arrêtée par `--timeout` (60 s par défaut, 600 au plus), **1** erreur, dont une commande bloquée par les filtres du serveur.
+- `--no-wait` rend la main avec l'identifiant ; `darkey ssh result <ID>` attend et affiche le résultat, gardé 15 minutes.
+- Un seul argument entre guillemets est envoyé tel quel. Plusieurs sont joints par des espaces, comme avec `ssh`.
+- Pas de terminal ni d'entrée : les commandes interactives ne fonctionnent pas.
+- Les secrets du coffre qui apparaissent dans la sortie sont masqués par le serveur Darkey, avant d'arriver à la CLI.
 
 ## Demander un accès (`darkey keys`, `darkey me`, `darkey request`)
 
